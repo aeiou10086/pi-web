@@ -55,6 +55,9 @@ test("list versions expose idle session creation, rename and deletion to other w
   const created = await list();
   assert.ok(created.sessionListVersion > initial.sessionListVersion);
   assert.equal(created.sessions[0].id, sessionId);
+  const hydrated = await (await getSessionList(new Request("http://localhost/api/sessions?hydrate=1&sidebar=1"))).json();
+  assert.equal(hydrated.sessionListVersion, created.sessionListVersion);
+  assert.equal(hydrated.sessions[0].firstMessage, "Cross-window search fixture");
   assert.deepEqual(created.runningSessionIds, []);
 
   const context = { params: Promise.resolve({ id: sessionId }) };

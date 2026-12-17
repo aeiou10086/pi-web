@@ -73,6 +73,7 @@ test("New restores the draft after session navigation and workspace auto-restore
       const response = Promise.withResolvers();
       const context = vm.createContext({
         ...draftStore,
+        ...await jiti.import("../lib/remote-workspace-key.ts"),
         crypto: globalThis.crypto,
         queueMicrotask,
         URLSearchParams,
@@ -114,6 +115,8 @@ test("New restores the draft after session navigation and workspace auto-restore
       `), context);
       // Run the actual hook cleanup with the outgoing mount's captured draft key.
       const makeCleanup = vm.runInContext(stripTypeScriptTypes(`((isNew, newSessionDraftKey) => {
+        const promptRunIdRef = { current: {} };
+        ${hookSource.slice(hookSource.indexOf("function endAdmission("), hookSource.indexOf("type AgentStateResponse"))}
         const sessionHookMountedRef = { current: true };
         const newSessionPromotedRef = { current: false };
         const sessionIdRef = { current: null };

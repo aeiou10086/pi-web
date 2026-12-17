@@ -27,7 +27,9 @@ export async function GET(req: Request) {
     perf?.span("start");
     const persistedSessionsPromise = summary
       ? listSessionSummaries()
-      : listAllSessions({ force });
+      : !force && searchParams.get("hydrate") === "1"
+        ? listAllSessions({ hydrate: true })
+        : listAllSessions({ force });
     // Capture before awaiting: mutations during the scan still require a later refresh.
     const sessionListVersion = getSessionListVersion();
     const [persistedSessions, runtimeSessions] = await Promise.all([
@@ -35,7 +37,15 @@ export async function GET(req: Request) {
       attachSessionProjectInfo(getRpcSessionInfos()),
     ]);
     perf?.span("scan+projects");
-    const sessions = mergeSessionLists(persistedSessions, runtimeSessions);
+    const merged = mergeSessionLists(persistedSessions, runtimeSessions);
+    // The sidebar groups subagents under their parent. Their often very long
+    // first prompts are only needed for agent-panel search. Never mutate a
+    // shared row: the ordinary listing and full-text search stay lossless.
+    const sessions = searchParams.get("sidebar") === "1"
+      ? merged.map(row => row.relation?.kind === "subagent" && row.relation.description && row.firstMessage
+        ? { ...row, firstMessage: "" }
+        : row)
+      : merged;
     return perf?.attach(jsonResponse(
       req,
       {

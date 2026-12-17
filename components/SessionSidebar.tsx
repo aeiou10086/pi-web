@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
 import type { RemoteWorkspace } from "@/lib/remote-workspace";
+import { fetchInitialSession } from "@/lib/initial-session";
 import { listSessionFamilies } from "@/lib/session-family";
 import { loadExplorerOpen, saveExplorerOpen } from "@/lib/file-explorer-state";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -100,8 +101,10 @@ function ToolbarIconButton({
   );
 }
 
-function sessionListUrl(summary: boolean, force: boolean): string {
-  if (summary) return "/api/sessions?summary=1";
+type ListPhase = "normal" | "summary" | "hydrate";
+function sessionListUrl(phase: ListPhase, force: boolean): string {
+  if (phase === "summary") return "/api/sessions?summary=1";
+  if (phase === "hydrate") return "/api/sessions?hydrate=1";
   if (force) return "/api/sessions?force=1";
   return "/api/sessions";
 }
@@ -111,6 +114,7 @@ interface Props {
   onSelectSession: (session: SessionInfo, isRestore?: boolean, entryId?: string, blockIndex?: number) => void;
   onNewSession?: (sessionId: string, cwd: string) => void;
   initialSessionId?: string | null;
+  agentPanelOpen?: boolean;
   skipInitialProjectSelection?: boolean;
   onInitialRestoreDone?: () => void;
   refreshKey?: number;
@@ -385,13 +389,16 @@ function PiWebTitle() {
   );
 }
 
-export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSession, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onRemoteWorkspaceChange, onOpenFile, onOpenTerminal, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onBackgroundTaskDone, onRunningSessionIdsChange, onSessionsChange }: Props) {
+export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSession, initialSessionId, agentPanelOpen, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onRemoteWorkspaceChange, onOpenFile, onOpenTerminal, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onBackgroundTaskDone, onRunningSessionIdsChange, onSessionsChange }: Props) {
   const { t } = useI18n();
+  const [initialRead, setInitialRead] = useState<{ id: string; row: SessionInfo | null } | null>(null);
+  const initialRow = initialRead?.id === initialSessionId ? initialRead?.row : null;
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
   // Tracked in a ref only: the version is compared against the polled value to
   // decide whether the list needs reloading, and no render reads it.
   const sessionListVersionRef = useRef<number | null>(null);
   const sessionLoadIdRef = useRef(0);
+  const needAgentSearchRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedCwd, setSelectedCwd] = useState<string | null>(null);
@@ -508,12 +515,15 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     return () => ro.disconnect();
   }, [sessionSearchActive]);
 
-  const loadSessions = useCallback(async (showLoading = false, force = false, summary = false) => {
+  const loadSessions = useCallback(async (showLoading = false, force = false, phase: ListPhase = "normal") => {
     const loadId = ++sessionLoadIdRef.current;
     try {
       if (showLoading) setLoading(true);
-      const res = await fetch(sessionListUrl(summary, force), {
+      const url = sessionListUrl(phase, force);
+      const compact = !needAgentSearchRef.current;
+      const res = await fetch(compact ? `${url}${url.includes("?") ? "&" : "?"}sidebar=1` : url, {
         cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json() as {
@@ -546,42 +556,70 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
         return next.size === prev.size ? prev : next;
       });
       setError(null);
+      return data.sessions.some(session => session.detailsPending);
     } catch (e) {
-      if (loadId === sessionLoadIdRef.current) setError(String(e));
+      if (loadId === sessionLoadIdRef.current) {
+        setError(String(e));
+        if (sessionListVersionRef.current === null) sessionListVersionRef.current = -1;
+      }
+      return true;
     } finally {
       if (loadId === sessionLoadIdRef.current) setLoading(false);
     }
   }, []);
 
-  const initialLoadDone = useRef(false);
+  const restoredRef = useRef(false);
   useEffect(() => {
-    const isFirst = !initialLoadDone.current;
-    initialLoadDone.current = true;
+    if (!initialSessionId || skipInitialProjectSelection || restoredRef.current
+      || selectedSessionId || selectedCwd || selectedCwdProp) return;
+    const controller = new AbortController();
     let active = true;
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    void fetchInitialSession(initialSessionId, controller.signal)
+      .catch(() => null) // Missing, timed out or malformed: use normal catalogue restore.
+      .then(row => {
+        if (active && !restoredRef.current) setInitialRead({ id: initialSessionId, row });
+      })
+      .finally(() => clearTimeout(timer));
+    return () => { active = false; clearTimeout(timer); controller.abort(); };
+  }, [initialSessionId, skipInitialProjectSelection, selectedSessionId, selectedCwd, selectedCwdProp]);
 
-    if (isFirst) {
-      // Header/stat metadata is enough to select the URL session and paint the
-      // sidebar. Hydrate exact counts, names, and first messages once the
-      // selected chat has had a chance to start loading.
-      void loadSessions(true, false, true).then(() => {
-        if (!active) return;
+  // Hydrate searchable subagent prompts on first use. Keep future refreshes
+  // complete for this mount and discard any older compact response by loadId.
+  useEffect(() => {
+    if (!agentPanelOpen || needAgentSearchRef.current) return;
+    needAgentSearchRef.current = true;
+    void loadSessions();
+  }, [agentPanelOpen, loadSessions]);
+
+  const initialRefreshKey = useRef(refreshKey);
+  useEffect(() => {
+    let active = true;
+    // Give the selected session a head start, but never strand the sidebar
+    // behind a slow or missing session. Tab memory is applied after mount.
+    if (refreshKey !== initialRefreshKey.current) {
+      void loadSessions(false, true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void loadSessions(true, false, "summary").then(needsDetails => {
+        if (!active || !needsDetails) return;
+        const generation = sessionLoadIdRef.current;
         detailsHydrationTimerRef.current = setTimeout(() => {
           detailsHydrationTimerRef.current = null;
-          if (active) void loadSessions(false, true);
+          if (active && generation === sessionLoadIdRef.current) void loadSessions(false, false, "hydrate");
         }, SESSION_DETAILS_HYDRATION_DELAY_MS);
       });
-    } else {
-      void loadSessions(false, true);
-    }
-
+    }, initialSessionId ? 200 : 0);
     return () => {
       active = false;
+      clearTimeout(timer);
       if (detailsHydrationTimerRef.current) {
         clearTimeout(detailsHydrationTimerRef.current);
         detailsHydrationTimerRef.current = null;
       }
     };
-  }, [loadSessions, refreshKey]);
+  }, [loadSessions, refreshKey, initialSessionId]);
 
   // Browser storage is unavailable during server rendering. Restore the panel
   // preference after hydration so a collapsed explorer stays collapsed on reload.
@@ -633,7 +671,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
           data.completionNotificationSuppressedSessionIds ?? [],
         );
         setRunningSessionIds(new Set(data.runningSessionIds ?? []));
-        if (data.sessionListVersion !== sessionListVersionRef.current) {
+        if (sessionListVersionRef.current !== null && data.sessionListVersion !== sessionListVersionRef.current) {
           // Reuse the invalidated cache; forcing a scan would change the version again.
           await loadSessions();
         }
@@ -697,7 +735,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     const hasUnlistedRunningSession = newlyRunning.some(
       (id) => !allSessions.some((session) => session.id === id),
     );
-    if (completedInBackground.length > 0 || hasUnlistedRunningSession) {
+    if (sessionListVersionRef.current !== null && (completedInBackground.length > 0 || hasUnlistedRunningSession)) {
       loadSessions(false, true);
     }
     if (completedWithNotifications.length > 0) {
@@ -732,8 +770,6 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     }).catch(() => {});
   }, []);
 
-  const restoredRef = useRef(false);
-
   const projectSelection = useCallback((root: string, key: string): ProjectSelection => ({
     root,
     key,
@@ -749,6 +785,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
     }
     if (validatedRemoteProject?.key === cwd) {
       return projectSelection(validatedRemoteProject.root, validatedRemoteProject.key);
+    }
+    if (initialRow?.cwd === cwd && !allSessions.length) {
+      return projectSelection(initialRow.remoteWorkspace?.label ?? initialRow.projectRoot ?? cwd, workspaceKeyOf(initialRow));
     }
     // Remote workspaces: the local anchor dir is not a real project, so the
     // session's remote identity must win over worktree/project resolution.
@@ -776,7 +815,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
           workspaceKeyOf(match),
         )
       : projectSelection(cwd, cwd);
-  }, [validatedProject, validatedRemoteProject, worktreeState, allSessions, projectSelection]);
+  }, [validatedProject, validatedRemoteProject, worktreeState, allSessions, initialRow, projectSelection]);
 
   // A worktree/session refresh can hydrate the stable key without changing
   // cwd, so notify when either changes. The parent treats same-cwd key changes
@@ -846,13 +885,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
 
   // Auto-select cwd and restore session from URL on first load
   useEffect(() => {
-    if (allSessions.length === 0 || skipInitialProjectSelection) return;
+    if (skipInitialProjectSelection || selectedSessionId || selectedCwdProp) return;
+    // Neither a faster catalogue nor a failed/empty scan can decide the
+    // outcome of an in-flight direct restore. Don't mount a second reader.
+    if (initialSessionId && initialRead?.id !== initialSessionId && !restoredRef.current) return;
+    if (!initialRow && !allSessions.length && loading) return;
 
     if (selectedCwd === null) {
       // If restoring a session, set cwd to match that session
       if (initialSessionId && !restoredRef.current) {
         restoredRef.current = true;
-        const target = allSessions.find((s) => s.id === initialSessionId);
+        const target = initialRow ?? allSessions.find((s) => s.id === initialSessionId);
         if (target) {
           setSelectedCwd(target.cwd);
           onSelectSession(target, true);
@@ -864,7 +907,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
       const projects = getRecentProjects(allSessions);
       if (projects.length > 0) setSelectedCwd(projects[0].root);
     }
-  }, [allSessions, selectedCwd, initialSessionId, skipInitialProjectSelection, onSelectSession, onInitialRestoreDone]);
+  }, [allSessions, initialRead, initialRow, loading, selectedSessionId, selectedCwdProp, selectedCwd, initialSessionId, skipInitialProjectSelection, onSelectSession, onInitialRestoreDone]);
 
   // Prefer an exact UI selection while a refetch is in flight. Once the
   // response catches up, the server-resolved path handles Windows case and

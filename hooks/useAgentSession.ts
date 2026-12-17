@@ -28,6 +28,7 @@ import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { RemoteWorkspace } from "@/lib/remote-workspace";
 import { mergeSessionStats, type SessionFileStats } from "@/lib/session-stats";
 import { userMessageKey } from "@/lib/prompt-recovery";
+import { takeInitialSession } from "@/lib/initial-session";
 import { agentEventSource } from "@/lib/stream-budget";
 import { AgentEventConnection } from "@/lib/agent-event-connection";
 import { isSystemMessageEvent } from "@/lib/agent-event-wire";
@@ -318,6 +319,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const isNew = session === null && newSessionCwd !== null;
 
+  const initialRowRef = useRef(session);
   const [data, setData] = useState<SessionData | null>(null);
   const [loading, setLoading] = useState(!isNew);
   const [error, setError] = useState<string | null>(null);
@@ -557,26 +559,31 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     let messagesLoaded = false;
     try {
       if (showLoading) setLoading(true);
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tree: "summary" });
-      if (options?.force) params.set("force", "1");
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?${params}`, {
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (res.status === 404) {
-        if (showLoading) {
-          setData(null);
-          setActiveLeafId(null);
-          setMessages([]);
-          setEntryIds([]);
-          setHistoryCursor(null);
-          setHasEarlierMessages(false);
-          setError(null);
+      const initial = initialRowRef.current;
+      initialRowRef.current = null;
+      let d = options?.force && initial?.id === sid ? takeInitialSession(initial) : undefined;
+      if (!d) {
+        const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tree: "summary" });
+        if (options?.force) params.set("force", "1");
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?${params}`, {
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (res.status === 404) {
+          if (showLoading) {
+            setData(null);
+            setActiveLeafId(null);
+            setMessages([]);
+            setEntryIds([]);
+            setHistoryCursor(null);
+            setHasEarlierMessages(false);
+            setError(null);
+          }
+          deleteSessionViewSnapshot(sid);
+          return null;
         }
-        deleteSessionViewSnapshot(sid);
-        return null;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        d = await res.json() as SessionData;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = await res.json() as SessionData;
       if (sessionIdRef.current !== sid) return null;
       // Freshness check: when the disk snapshot is unchanged (same opaque
       // revision), keep any history the user already paged in instead of

@@ -709,6 +709,14 @@ export function AppShell() {
     // applyRemoteWorkspaceSwitch. A remote project selected via the dropdown
     // arrives as (remote label, workspaceKey), so resolve and delegate too.
     if (cwd && isRemoteWorkspaceKey(cwd)) return;
+    // The sidebar can now resolve the selected row before the catalogue. Its
+    // later remote identity notification isn't a request for a new composer.
+    if (cwd && selectedSession?.cwd === cwd && selectedSession.remoteWorkspace) {
+      suppressCwdBumpRef.current = false;
+      activeProjectKeyRef.current = workspaceKeyOf(selectedSession);
+      setActiveCwd(cwd);
+      return;
+    }
     const remote = resolveRemoteWorkspace(cwd, projectKey);
     if (remote) {
       applyRemoteWorkspaceSwitch(remote);
@@ -1238,6 +1246,7 @@ export function AppShell() {
         onSelectSession={handleSelectSession}
         onNewSession={handleNewSession}
         initialSessionId={initialSessionId}
+        agentPanelOpen={activeTopPanel === "agents"}
         skipInitialProjectSelection={initialNavigation.requestedCwd !== null}
         onInitialRestoreDone={handleInitialRestoreDone}
         refreshKey={refreshKey}

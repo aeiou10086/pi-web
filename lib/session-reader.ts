@@ -2,8 +2,9 @@ import {
   SessionManager,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { closeSync, type Dirent, fstatSync, openSync, readSync, statSync } from "fs";
-import { readdir } from "fs/promises";
+import { type BigIntStats, closeSync, type Dirent, fstatSync, openSync, readSync, statSync } from "fs";
+import { open, readdir, stat, type FileHandle } from "fs/promises";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import type { AgentMessage, ImageContent, SessionEntry, SessionHeader, SessionInfo, SessionContext } from "./types";
 import { normalizeToolCalls } from "./normalize";
@@ -86,15 +87,13 @@ function readBoundedTailLines(filePath: string, maxBytes: number): string[] {
   }
 }
 
-function parseSessionEntries(lines: readonly string[]): SessionEntry[] {
-  return lines.flatMap((line) => {
-    try {
-      const entry = JSON.parse(line) as SessionEntry;
-      return [entry];
-    } catch {
-      return [];
-    }
-  });
+function parseRelationEntry(line: string): SessionEntry | undefined {
+  try {
+    const entry = JSON.parse(line) as SessionEntry;
+    return entry?.type === "custom" ? entry : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -138,19 +137,44 @@ export function readLatestSessionEntryId(filePath: string | undefined): string |
   return undefined;
 }
 
-function readSessionRelationEntries(filePath: string): SessionEntry[] {
-  const prefixEntries = parseSessionEntries(
-    readBoundedLines(filePath, SESSION_RELATION_MAX_BYTES, SESSION_RELATION_MAX_LINES).slice(1),
-  );
-  const isSubagent = prefixEntries.some((entry) => (
-    entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE
-  ));
-  if (!isSubagent) return prefixEntries;
+async function readRange(file: FileHandle, start: number, length: number): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await file.read(buffer, offset, length - offset, start + offset);
+    if (!bytesRead) throw new Error("Session truncated during relation probe");
+    offset += bytesRead;
+  }
+  return buffer;
+}
 
-  return [
-    ...prefixEntries,
-    ...parseSessionEntries(readBoundedTailLines(filePath, SESSION_RESULT_MAX_BYTES)),
-  ];
+async function readSessionRelationEntries(file: FileHandle, size: number): Promise<SessionEntry[]> {
+  // Usually the header and metadata both fit in one small read. Never decode
+  // a partial second line at the prefix limit or a partial first tail line.
+  const limit = Math.min(size, SESSION_RELATION_MAX_BYTES);
+  let head = await readRange(file, 0, Math.min(limit, 4096));
+  const first = head.indexOf(10);
+  if (head.length < limit && (first < 0 || head.indexOf(10, first + 1) < 0)) {
+    head = Buffer.concat([head, await readRange(file, head.length, limit - head.length)]);
+  }
+  const lines = head.toString("utf8").split("\n", SESSION_RELATION_MAX_LINES + 1);
+  if (lines.length < 2 || (lines.length === 2 && head.length < size)) return [];
+  const meta = parseRelationEntry(lines[1]);
+  if (meta?.type !== "custom" || meta.customType !== SUBAGENT_META_TYPE) return [];
+
+  // Include the previous byte so a line exactly on the boundary survives.
+  const start = Math.max(0, size - SESSION_RESULT_MAX_BYTES - 1);
+  const tail = head.length === size ? head : await readRange(file, start, size - start);
+  const tailLines = tail.toString("utf8").split("\n");
+  const entries: SessionEntry[] = [meta];
+  for (let i = size > SESSION_RESULT_MAX_BYTES ? 1 : 0; i < tailLines.length; i++) {
+    // Even a bounded tail can contain thousands of tiny or malformed lines.
+    if (i && i % 256 === 0) await yieldToLoop();
+    if (!tailLines[i]) continue;
+    const entry = parseRelationEntry(tailLines[i]);
+    if (entry) entries.push(entry);
+  }
+  return entries;
 }
 
 export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
@@ -218,32 +242,87 @@ export function mergeSessionLists(
   return [...byId.values()].sort((a, b) => b.modified.localeCompare(a.modified));
 }
 
-type ScannedSubagent = NonNullable<ReturnType<typeof readSubagentRun>>;
+type ScannedSubagent = Pick<NonNullable<ReturnType<typeof readSubagentRun>>,
+  "parentSessionId" | "profile" | "description" | "status">;
 
-function resolveScannedSessionRelation(
-  scanned: ScannedSessionInfo,
-  pathToId: Map<string, string>,
-): { originSessionId?: string; subagent: ScannedSubagent | null } {
-  const originSessionId = scanned.parentSessionPath
-    ? pathToId.get(sessionPathKey(scanned.parentSessionPath))
-    : undefined;
-  if (!scanned.parentSessionPath) return { originSessionId, subagent: null };
+// Cache only file-derived fields (including null for forks), never the parent
+// lookup, entries, task or result. Cap both path count and retained text.
+const relationCache = new Map<string, {
+  fingerprint: string; subagent: ScannedSubagent | null; chars: number;
+}>();
+const RELATION_CACHE_MAX_ENTRIES = 8192;
+const RELATION_CACHE_MAX_CHARS = 4 * 1024 * 1024;
+let relationChars = 0;
 
+function relationFingerprint(s: BigIntStats): string {
+  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+}
+
+function forgetRelation(key: string): void {
+  relationChars -= relationCache.get(key)?.chars ?? 0;
+  relationCache.delete(key);
+}
+
+async function probeSubagent(scanned: ScannedSessionInfo, size: number): Promise<ScannedSubagent | null> {
+  const file = await open(scanned.path, "r");
   try {
-    const subagent = readSubagentRun(readSessionRelationEntries(scanned.path), scanned.id, scanned.path);
-    return { originSessionId, subagent };
+    const entries = await readSessionRelationEntries(file, size);
+    const run = readSubagentRun(entries, scanned.id, scanned.path);
+    // Detach strings from the parsed JSONL buffers as well as dropping the run.
+    return run && structuredClone({
+      parentSessionId: run.parentSessionId, profile: run.profile,
+      description: run.description, status: run.status,
+    });
+  } finally {
+    await file.close();
+  }
+}
+
+async function readScannedSubagent(scanned: ScannedSessionInfo, retry = true): Promise<ScannedSubagent | null> {
+  const key = sessionPathKey(scanned.path);
+  try {
+    // Scanner timestamps may describe the last message, not the file. Check
+    // identity even on a forced refresh with identical size and restored mtime.
+    const stats = await stat(scanned.path, { bigint: true });
+    const fingerprint = relationFingerprint(stats);
+    const cached = relationCache.get(key);
+    if (cached?.fingerprint === fingerprint) {
+      relationCache.delete(key);
+      relationCache.set(key, cached);
+      return cached.subagent;
+    }
+    forgetRelation(key);
+    const subagent = await probeSubagent(scanned, Number(stats.size));
+    // Recheck the path, not just the descriptor: a rename can replace an
+    // open file. Retry once without letting an active writer starve the list.
+    if (relationFingerprint(await stat(scanned.path, { bigint: true })) !== fingerprint) {
+      return retry ? readScannedSubagent(scanned, false) : subagent;
+    }
+    const chars = key.length + fingerprint.length + (subagent
+      ? subagent.parentSessionId.length + subagent.profile.length + subagent.description.length + subagent.status.length : 0);
+    forgetRelation(key); // A concurrent scan may have populated it.
+    relationCache.set(key, { fingerprint, subagent, chars });
+    relationChars += chars;
+    while (relationCache.size > RELATION_CACHE_MAX_ENTRIES || relationChars > RELATION_CACHE_MAX_CHARS) {
+      forgetRelation(relationCache.keys().next().value!);
+    }
+    return subagent;
   } catch {
-    // Malformed or concurrently removed session.
-    return { originSessionId, subagent: null };
+    // Retry transient I/O failures on the next list, not as cached forks.
+    forgetRelation(key);
+    return null;
   }
 }
 
 function mapScannedSession(
   scanned: ScannedSessionInfo,
   pathToId: Map<string, string>,
+  subagent: ScannedSubagent | null,
 ): SessionInfo {
   cacheSessionPath(scanned.id, scanned.path);
-  const { originSessionId, subagent } = resolveScannedSessionRelation(scanned, pathToId);
+  const originSessionId = scanned.parentSessionPath
+    ? pathToId.get(sessionPathKey(scanned.parentSessionPath))
+    : undefined;
   const detailsPending = scanned.detailsPending === true;
   return {
     path: scanned.path,
@@ -273,7 +352,19 @@ function mapScannedSession(
 async function buildSessionList(scanned: ScannedSessionInfo[]): Promise<SessionInfo[]> {
   const pathToId = new Map<string, string>();
   for (const session of scanned) pathToId.set(sessionPathKey(session.path), session.id);
-  return attachSessionProjectInfo(scanned.map((session) => mapScannedSession(session, pathToId)));
+  // Bound open descriptors and simultaneous JSON decodes. Keep mapping and
+  // path-cache updates in scanner order regardless of I/O completion order.
+  const relations = new Array<ScannedSubagent | null>(scanned.length).fill(null);
+  let next = 0;
+  async function worker() {
+    while (next < scanned.length) {
+      const index = next++;
+      const session = scanned[index];
+      if (session.parentSessionPath) relations[index] = await readScannedSubagent(session);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, scanned.length) }, worker));
+  return attachSessionProjectInfo(scanned.map((session, index) => mapScannedSession(session, pathToId, relations[index])));
 }
 
 async function loadAllSessions(): Promise<SessionInfo[]> {
@@ -289,22 +380,22 @@ export async function listSessionSummaries(): Promise<SessionInfo[]> {
   return buildSessionList(await listSessionsIncremental({ deferDetails: true }));
 }
 
-export async function listAllSessions(options: { force?: boolean; allowStale?: boolean } = {}): Promise<SessionInfo[]> {
+export async function listAllSessions(options: { force?: boolean; allowStale?: boolean; hydrate?: boolean } = {}): Promise<SessionInfo[]> {
   if (options.force) invalidateSessionListCache();
   const generation = globalThis.__piSessionListGeneration ?? 0;
 
   // Return cached result if still fresh (avoids re-scanning session files
   // and re-spawning git processes on every page load).
   const cache = globalThis.__piSessionListCache;
-  if (cache && cache.generation === generation && Date.now() - cache.ts < SESSION_LIST_CACHE_TTL_MS) {
+  // A pending summary row needs a fresh read, not an invalidation that
+  // prompts every other browser tab to download the catalogue again.
+  if (!options.hydrate && cache && cache.generation === generation && Date.now() - cache.ts < SESSION_LIST_CACHE_TTL_MS) {
     return cache.data;
   }
 
   // Callers that only need session metadata — mapping search hits onto sidebar
   // rows, for example — can take the previous scan and let the rebuild happen in
-  // the background. A rebuild costs hundreds of milliseconds because it re-reads
-  // every forked and subagent session, and it is triggered by ordinary agent
-  // activity rather than by anything the caller did.
+  // the background. Ordinary agent activity can trigger frequent rebuilds.
   if (options.allowStale && cache) {
     void listAllSessions().catch(() => undefined);
     return cache.data;

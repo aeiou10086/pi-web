@@ -28,11 +28,14 @@ export function isPromptRejectedError(error: unknown): error is AgentCommandErro
 export async function sendAgentCommand<T = unknown>(
   sessionId: string,
   command: Record<string, unknown>,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<T> {
+  const signal = options?.signal ?? (options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined);
   const res = await fetch(`/api/agent/${encodeURIComponent(sessionId)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(command),
+    signal,
   });
   const body = (await res.json().catch(() => ({}))) as {
     success?: boolean;
@@ -41,12 +44,14 @@ export async function sendAgentCommand<T = unknown>(
     code?: string;
     accepted?: boolean;
   };
-  if (!res.ok || body.error) {
+  // Body consumption can be aborted after the headers arrived.
+  signal?.throwIfAborted();
+  if (!res.ok || body?.error || body?.success !== true) {
     throw new AgentCommandError(
-      body.error ?? `HTTP ${res.status}`,
+      body?.error ?? (res.ok ? "Command acknowledgement missing. Check the session before retrying." : `HTTP ${res.status}`),
       res.status,
-      body.code,
-      body.accepted,
+      body?.code,
+      body?.accepted,
     );
   }
   return body.data as T;

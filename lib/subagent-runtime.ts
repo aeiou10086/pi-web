@@ -33,7 +33,6 @@ import {
 import type { SessionEntry } from "./types";
 import { buildSubagentPromptPlan } from "./subagent-prompt";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
-import { blueGreenDocs } from "./stable-pi-docs";
 import { appendSubagentInputFiles, loadSubagentInputFiles } from "./subagent-input";
 import { projectTrustReloadOptions } from "./project-trust";
 import { resolveShellTools } from "./powershell-settings";
@@ -235,9 +234,9 @@ export function createSubagentController(
             : {}),
           appendSystemPrompt,
           // The exact prompt is sent through before_agent_start; see lib/exact-system-prompt.ts.
-          extensionFactories: promptPlan.exactSystemPrompt !== undefined
-            ? [createExactSystemPromptExtension(() => promptPlan.exactSystemPrompt)]
-            : blueGreenDocs(),
+          ...(promptPlan.exactSystemPrompt !== undefined
+            ? { extensionFactories: [createExactSystemPromptExtension(() => promptPlan.exactSystemPrompt)] }
+            : {}),
         },
         ...((profile.loadExtensions || profile.loadSkills)
           ? { resourceLoaderReloadOptions: projectTrustReloadOptions(childCwd, agentDir) }

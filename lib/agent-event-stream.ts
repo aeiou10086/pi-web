@@ -33,6 +33,12 @@ type StreamCloser = (closeController: boolean | "error") => void;
 const activeStreamClosers: Set<StreamCloser> =
   ((globalThis as Record<symbol, Set<StreamCloser>>)[CLOSER_REGISTRY] ??= new Set<StreamCloser>());
 
+// File viewers and terminals also hold HTTP/1 sockets open during shutdown.
+export function registerShutdownStream(close: () => void): () => void {
+  activeStreamClosers.add(close);
+  return () => { activeStreamClosers.delete(close); };
+}
+
 /** Close every live SSE stream (called on process shutdown signals). */
 export function closeAllAgentEventStreams(): void {
   for (const close of [...activeStreamClosers]) {

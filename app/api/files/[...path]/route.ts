@@ -1,3 +1,4 @@
+import { registerShutdownStream } from "@/lib/agent-event-stream";
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
@@ -653,14 +654,31 @@ export async function GET(
       let lastIno = stat?.ino ?? 0;
       let lastSize = stat?.size ?? 0;
       let lastExists = stat !== undefined;
+      let unregister: (() => void) | undefined;
+      const stopWatching = () => {
+        unregister?.();
+        request.signal.removeEventListener("abort", stopWatching);
+        try { watcher?.close(); } catch { /* already closed */ }
+        watcher = null;
+      };
       const stream = new ReadableStream({
         start(controller) {
+          unregister = registerShutdownStream(() => {
+            stopWatching();
+            controller.error(new Error("pi-web server shutting down"));
+          });
+          if (request.signal.aborted) {
+            stopWatching();
+            controller.close();
+            return;
+          }
+          request.signal.addEventListener("abort", stopWatching, { once: true });
           const send = (eventName: string, data: Record<string, unknown>) => {
             const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
             try {
               controller.enqueue(new TextEncoder().encode(payload));
             } catch {
-              // client disconnected
+              stopWatching();
             }
           };
           try {
@@ -694,21 +712,19 @@ export async function GET(
               }
             });
             watcher.on("error", () => {
-              try { watcher?.close(); } catch { /* ignore */ }
-              watcher = null;
+              stopWatching();
               try { controller.close(); } catch { /* ignore */ }
             });
             // The client snapshots only after this event, so emit it after the
             // watcher exists to avoid dropping changes between those steps.
             send("connected", { filePath });
           } catch {
+            stopWatching();
             send("error", { message: "Failed to watch file" });
             controller.close();
           }
         },
-        cancel() {
-          try { watcher?.close(); } catch { /* ignore */ }
-        },
+        cancel: stopWatching,
       });
       return new Response(stream, {
         headers: {

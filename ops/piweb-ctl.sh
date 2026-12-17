@@ -59,7 +59,7 @@ listener_pid() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1 || tr
 
 http_code() {
   local c
-  c=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/" 2>/dev/null) || true
+  c=$(curl --noproxy '*' -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/" 2>/dev/null) || c=000
   echo "${c:-000}"
 }
 
@@ -75,8 +75,8 @@ inside_pid() {
 
 # 若要杀的进程是自己的祖先：拒绝，或按 --detach 甩到后台
 self_guard() {
-  local port="$1" pid
-  pid=$(listener_pid "$port")
+  local port="$1" pid="${2:-}"
+  if [ -z "$pid" ]; then pid=$(listener_pid "$port"); fi
   [ -z "$pid" ] && return 0
   inside_pid "$pid" || return 0
   if [ "$DETACH" = "1" ]; then
@@ -129,66 +129,175 @@ prod_ok() {
 }
 
 # ---------------------------------------------------------------- actions
-do_stop() {
-  local pid
-  pid=$(listener_pid "$PORT")
-  if [ -z "$pid" ]; then info "$ROLE(:$PORT) 未运行"; return 0; fi
-  self_guard "$PORT"
-  info "$ROLE(:$PORT) 停止 pid $pid"
-  kill "$pid" 2>/dev/null || true
-  local i
-  for i in $(seq 1 20); do
-    [ -z "$(listener_pid "$PORT")" ] && break
-    sleep 1
-  done
-  if [ -n "$(listener_pid "$PORT")" ]; then
-    info "$ROLE(:$PORT) 20s 未退出，SIGKILL"
-    kill -9 "$pid" 2>/dev/null || true
-    sleep 1
+# 停止时不能像状态查询那样只取首行。lsof 无匹配为 1 + 空输出；
+# 多个监听者、诊断信息或非法 PID 一律拒绝，不允许向进程组发信号。
+retire_listener() {
+  local out rc=0
+  out=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>&1) || rc=$?
+  if [ "$rc" = 1 ] && [ -z "$out" ]; then return 0; fi
+  [[ "$rc" = 0 && "$out" =~ ^[1-9][0-9]{0,8}$ && "$out" != 1 ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# 在 TERM 前固定身份，两次发信号前都重新核对。只接受 Next 设置的完整
+# 进程标题，不能仅凭 node、cwd 或命令参数中出现 next-server 判断。
+next_identity() {
+  local pid="$1" cwd row uid dow month day clock year title fields=uid=,lstart=
+  local next_title='^next-server( \(v[0-9][0-9A-Za-z.+_-]*\))?$'
+  # 刚 fork 时还没有 Next 标题，先钉住 $! 的 owner 和出生时间，不读取 env 的参数。
+  if [ "${2:-}" != birth ]; then
+    cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || return 1
+    [ -n "$cwd" ] && [ "$cwd" -ef "$SRC" ] || return 1
+    fields=$fields,command=
   fi
-  hist "stop  $ROLE :$PORT pid=$pid src=$SRC"
+  row=$(LC_ALL=C ps -ww -p "$pid" -o "$fields" 2>/dev/null) || return 1
+  read -r uid dow month day clock year title <<< "$row" || return 1
+  [[ "$uid" = "$EUID" && "$year" =~ ^[0-9]{4}$ ]] || return 1
+  local birth="$uid $dow $month $day $clock $year"
+  if [ "${2:-}" = birth ]; then printf '%s\n' "$birth"; return 0; fi
+  [[ "$title" =~ $next_title ]] || return 1
+  printf '%s|%s|%s\n' "$birth" "$cwd" "$title"
+}
+
+# 非子进程不能 wait；僵尸已退出，不再持有连接。查询失败不等于退出。
+pid_exited() {
+  local state rc=0
+  state=$(LC_ALL=C ps -p "$1" -o stat= 2>&1) || rc=$?
+  if [ "$rc" = 1 ] && [ -z "$state" ] && ! kill -0 "$1" 2>/dev/null; then return 0; fi
+  [ "$rc" = 0 ] && [ -n "$state" ] || die "无法确认 pid $1 是否退出"
+  [[ "$state" =~ ^[[:space:]]*Z ]]
+}
+
+wait_exit() {
+  local i
+  for ((i=0; i<$2; i++)); do
+    pid_exited "$1" && return 0
+    sleep 1 || die "等待 pid $1 退出失败"
+  done
+  pid_exited "$1"
+}
+
+# history 兼作每个角色的所有权日志；只认最后一条生命周期记录，不回搜旧 PID。
+# 不推断无身份字段的遗留记录；升级时先人工核实旧实例，并追加一次 adopt。
+managed_target() {
+  local log="$PIWEB_HOME/history.log" line date time event role port pid rest id birth
+  [ -e "$log" ] || return 0
+  line=$(awk -v r="$ROLE" '$4==r && $3~/^(launch|start|retire|stop|adopt)$/ {last=$0} END {print last}' "$log") || return 1
+  [ -n "$line" ] || return 0
+  read -r date time event role port pid rest <<< "$line" || return 1
+  [ "$event" != stop ] || return 0
+  [[ "$pid" =~ ^pid=[1-9][0-9]{0,8}$ && "$pid" != pid=1 ]] || return 1
+  pid=${pid#pid=}
+  pid_exited "$pid" && return 0
+  [ "$port" = ":$PORT" ] || return 1
+  id=$(next_identity "$pid") || return 1
+  birth=${id%%|*}
+  case "$event:$rest" in
+    "launch:src=$SRC id=$birth"|"retire:src=$SRC id=$id"|"adopt:src=$SRC id=$id"|"start:build="*" http="*" src=$SRC id=$id") ;;
+    *) return 1 ;;
+  esac
+  printf '%s %s\n' "$pid" "$id"
+}
+
+require_idle() {
+  local target listener
+  target=$(managed_target) && listener=$(retire_listener) || die "$ROLE(:$PORT) 无法确认已停止"
+  [ -z "$target$listener" ] || die "$ROLE(:$PORT) 仍有进程或监听者，请先完成停止"
+}
+
+signal_next() {
+  local pid="$1" original="$2" sig="$3" listener current
+  listener=$(retire_listener) || die "$ROLE(:$PORT) 无法确认唯一监听者，拒绝 SIG$sig"
+  [ -z "$listener" ] || [ "$listener" = "$pid" ] || die "$ROLE(:$PORT) 已被 pid $listener 接管，拒绝 SIG$sig"
+  if ! current=$(next_identity "$pid"); then
+    pid_exited "$pid" && return 0
+    die "$ROLE(:$PORT) 无法确认 pid $pid 身份，拒绝 SIG$sig"
+  fi
+  [ "$current" = "$original" ] || die "$ROLE(:$PORT) pid $pid 身份已改变，拒绝 SIG$sig"
+  kill -"$sig" "$pid" || pid_exited "$pid" || die "向 pid $pid 发送 SIG$sig 失败"
+}
+
+do_stop() {
+  local pid original listener target
+  target=$(managed_target) || die "$ROLE(:$PORT) 无法验证控制器记录与进程身份，拒绝停止"
+  pid=${target%% *}; original=${target#* }
+  listener=$(retire_listener) || die "$ROLE(:$PORT) 无法确认唯一监听者，停止失败"
+  [ -z "$listener" ] || [ "$listener" = "$pid" ] || die "$ROLE(:$PORT) 监听者 pid $listener 不属于本实例"
+  if [ -z "$pid" ]; then
+    [ "$#" = 0 ] || pid_exited "$1" || die "本次启动的 pid $1 尚未退出"
+    info "$ROLE(:$PORT) 未运行"; return 0
+  fi
+  if [ "$#" -gt 0 ]; then
+    [ "$pid" = "$1" ] && [ "${original%%|*}" = "$2" ] || die "不是本次启动的实例，拒绝清理"
+  fi
+  self_guard "$PORT" "$pid"
+  # 必须先持久化，TERM 后即使控制器中断、端口已空，下次仍能核对原 PID。
+  hist "retire $ROLE :$PORT pid=$pid src=$SRC id=$original" || die "无法记录待退役实例"
+  info "$ROLE(:$PORT) 停止 pid $pid"
+  signal_next "$pid" "$original" TERM
+  # Next 收到 TERM 就可能关闭监听，但仍在处理长连接。不能以端口空闲代替退出。
+  if ! wait_exit "$pid" 20; then
+    info "$ROLE(:$PORT) pid $pid 20s 未退出，核对身份后尝试 SIGKILL"
+    signal_next "$pid" "$original" KILL
+    wait_exit "$pid" 5 || die "$ROLE(:$PORT) pid $pid 在 SIGKILL 后仍未退出"
+  fi
+  listener=$(retire_listener) || die "$ROLE(:$PORT) 无法确认端口已释放"
+  [ -z "$listener" ] || die "$ROLE(:$PORT) 仍由 pid $listener 监听，停止失败"
+  hist "stop  $ROLE :$PORT pid=$pid src=$SRC" || die "无法记录停止结果"
+}
+
+start_ready() {
+  local pid="$1" birth="$2" build="$3" i listener id code
+  for ((i=0; i<40; i++)); do
+    listener=$(retire_listener) || return 1
+    [ -z "$listener" ] || break
+    pid_exited "$pid" && return 1
+    sleep 1 || return 1
+  done
+  [ "$listener" = "$pid" ] || return 1
+  sleep 2 || return 1
+  id=$(next_identity "$pid") && [ "${id%%|*}" = "$birth" ] || return 1
+  [ "$(retire_listener)" = "$pid" ] || return 1
+  code=$(http_code "$PORT") || return 1
+  [ "$(retire_listener)" = "$pid" ] && [ "$(next_identity "$pid")" = "$id" ] || return 1
+  case "$code" in 200|30*) ;; *) info "$ROLE(:$PORT) http=$code"; return 1 ;; esac
+  hist "start $ROLE :$PORT pid=$pid build=$build http=$code src=$SRC id=$id" || return 1
+  info "$ROLE(:$PORT) 就绪 pid=$pid http=$code"
 }
 
 do_start() {
   ensure_node
-  [ -d "$SRC" ] || die "源码目录不存在: $SRC"
-  [ -f "$SRC/.next/BUILD_ID" ] || die "$SRC/.next 没有可用构建（缺 BUILD_ID）。staging 请先 build"
-  [ -x "$SRC/node_modules/.bin/next" ] || die "$SRC/node_modules 缺 next，请先 npm install"
-  [ -f "$PW_FILE" ] || die "缺密码文件 $PW_FILE"
-  [ -d "$AGENT_DIR" ] || die "数据目录不存在: $AGENT_DIR"
-  local pid
-  pid=$(listener_pid "$PORT")
-  [ -z "$pid" ] || die "$ROLE(:$PORT) 已在运行 pid ${pid}，请用 restart"
-
+  require_idle
+  local pid birth build
+  if [ ! -x "$SRC/node_modules/.bin/next" ] || [ ! -f "$PW_FILE" ] || [ ! -d "$AGENT_DIR" ]; then
+    info "$ROLE 缺 next、密码文件或数据目录，无法启动"; return 1
+  fi
+  build=$(cat "$SRC/.next/BUILD_ID") || return 1
   printf '\n===== piweb-ctl start %s role=%s build=%s src=%s =====\n' \
-      "$(now)" "$ROLE" "$(cat "$SRC/.next/BUILD_ID" 2>/dev/null || echo -)" "$SRC" >> "$LOG"
+      "$(now)" "$ROLE" "$build" "$SRC" >> "$LOG" || return 1
   info "$ROLE(:$PORT) 启动  src=$SRC  data=$AGENT_DIR"
+  # exec 保证 $! 就是服务 PID，而不是等待子进程的 shell。
   (
-    cd "$SRC"
-    env -u PI_CODING_AGENT_DIR -u PI_WEB_HOSTNAME -u PI_WEB_PASSWORD -u PI_WEB_ALLOWED_HOSTS \
+    cd "$SRC" || exit 1
+    exec env -u PI_CODING_AGENT_DIR -u PI_WEB_HOSTNAME -u PI_WEB_PASSWORD -u PI_WEB_ALLOWED_HOSTS \
         -u PIWEB_DETACHED -u PIWEB_RESUME_EXCLUDE -u PIWEB_RESUME_AFTER_SWITCH \
         PI_CODING_AGENT_DIR="$AGENT_DIR" \
         PI_WEB_PASSWORD="$(cat "$PW_FILE")" \
         PI_WEB_ALLOWED_HOSTS="$ALLOWED_HOSTS" \
         PIWEB_ROLE="$ROLE" \
-        nohup ./node_modules/.bin/next start -H "$BIND" -p "$PORT" >> "$LOG" 2>&1 < /dev/null &
-    disown
-  )
-  local i
-  for i in $(seq 1 40); do
-    [ -n "$(listener_pid "$PORT")" ] && break
-    sleep 1
-  done
-  pid=$(listener_pid "$PORT")
-  [ -n "$pid" ] || { tail -20 "$LOG" >&2; die "$ROLE(:$PORT) 40s 内未监听，见 $LOG"; }
-  sleep 2
-  local code
-  code=$(http_code "$PORT")
-  hist "start $ROLE :$PORT pid=$pid build=$(cat "$SRC/.next/BUILD_ID") http=$code src=$SRC"
-  case "$code" in
-    200|30*) info "$ROLE(:$PORT) 就绪 pid=$pid http=$code" ;;
-    *)       tail -20 "$LOG" >&2; die "$ROLE(:$PORT) 起来了但 http=${code}，见 $LOG" ;;
-  esac
+        nohup ./node_modules/.bin/next start -H "$BIND" -p "$PORT"
+  ) >> "$LOG" 2>&1 < /dev/null &
+  pid=$!
+  disown "$pid" 2>/dev/null || :
+  if ! birth=$(next_identity "$pid" birth); then
+    pid_exited "$pid" || die "无法核对本次启动的 pid $pid"
+    require_idle; return 1
+  fi
+  hist "launch $ROLE :$PORT pid=$pid src=$SRC id=$birth" || die "无法记录启动实例 pid $pid"
+  if start_ready "$pid" "$birth" "$build"; then return 0; fi
+  info "$ROLE(:$PORT) pid $pid 启动验证失败，清理本次实例，见 $LOG"
+  do_stop "$pid" "$birth" || die "启动失败且未能安全清理 pid $pid"
+  return 1
 }
 
 do_build() {
@@ -218,18 +327,7 @@ do_test() {
   ensure_node
   local out="$PIWEB_HOME/logs/test-$ROLE.log" fails="$PIWEB_HOME/logs/test-$ROLE.failures" base="$PIWEB_HOME/test-baseline.failures" rc=0
   if [ "$ROLE" = staging ]; then
-    local suite peer
-    # Exercise both real SDK installs with synthetic data only. A deliberate
-    # SDK upgrade can change the prefix, so compare only like versions.
-    peer=$(tr -d '\n' < "$PIWEB_HOME/prod.src")
-    if [ -f "$SRC/lib/stable-pi-docs.test.mjs" ]; then
-      if node -e 'const version = dir => require(dir + "/node_modules/@earendil-works/pi-coding-agent/package.json").version; process.exit(version(process.argv[1]) === version(process.argv[2]) ? 0 : 1)' "$SRC" "$peer"; then
-        info "检查两个 SDK 的续跑请求前缀（离线）"
-        (cd "$SRC" && PIWEB_TEST_SDK_PEER="$peer" node --experimental-strip-types --test --test-timeout=40000 lib/stable-pi-docs.test.mjs)
-      else
-        info "⚠ SDK 版本不同或缺失，需单独确认缓存迁移成本"
-      fi
-    fi
+    local suite
     for suite in "$SRC"/ops/piweb-*.test.py; do
       if [ -f "$suite" ]; then python3 -B "$suite"; fi
     done
@@ -302,7 +400,7 @@ do_sync_data() {
   load_role prod;    P_DIR="$AGENT_DIR"
   load_role staging; S_DIR="$AGENT_DIR"
   [ -d "$P_DIR" ] || die "prod 数据目录不存在: $P_DIR"
-  [ -z "$(listener_pid "$PORT")" ] || die "staging(:$PORT) 正在运行，先 stop 再 sync-data"
+  require_idle
   mkdir -p "$S_DIR"
   info "sync-data  $P_DIR  →  $S_DIR"
   info "  保留 staging 自己的: feishu-app.json feishu-state.json web-push.json；跳过 *.bak*"
@@ -383,7 +481,9 @@ do_swap() {
   fi
   local resume_helper="$PIWEB_HOME/piweb-resume-after-switch.py" resume_snapshot='[]'
   info "$kind: prod $p  →  $s"
-  load_role staging; do_stop
+  # do_swap 在 if/! 中被调用时，Bash 不会用 set -e 阻断后续的目录交换。
+  load_role staging
+  do_stop || die "$kind 中止：staging 停止失败"
   load_role prod
   if [ "$kind" = "switch" ] && [ "$resume_enabled" = "1" ] && [ -f "$resume_helper" ]; then
     if command -v python3 >/dev/null 2>&1 && [ -n "$(listener_pid "$PORT")" ]; then
@@ -392,20 +492,22 @@ do_swap() {
       resume_snapshot=$(PIWEB_RESUME_EXCLUDE="$resume_exclude" python3 "$resume_helper" snapshot "$PORT" "$PW_FILE") || resume_snapshot='[]'
     fi
   fi
-  do_stop
+  do_stop || die "$kind 中止：prod 停止失败"
 
   echo "$s" > "$PIWEB_HOME/prod.src"
   echo "$p" > "$PIWEB_HOME/staging.src"
   hist "$kind prod: $p -> $s   (staging 现为 ${p}，保留其 .next 作回滚)"
 
   load_role prod
-  if ! ( do_start ); then
+  # 不能用子 shell 吞掉清理失败的 die；仅可恢复的启动失败返回 1。
+  if ! do_start; then
+    require_idle
     info "⚠ 新 prod 起不来，自动回滚到 $p"
     echo "$p" > "$PIWEB_HOME/prod.src"
     echo "$s" > "$PIWEB_HOME/staging.src"
     hist "$kind FAILED, auto-rollback prod -> $p"
     load_role prod
-    do_start
+    do_start || die "$kind 失败，旧 prod 也未能启动，见 $LOG"
     die "$kind 失败，已回滚。见 $PIWEB_HOME/logs/prod.log"
   fi
   if [ "$resume_snapshot" != '[]' ]; then

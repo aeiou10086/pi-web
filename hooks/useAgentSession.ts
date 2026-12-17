@@ -15,6 +15,7 @@ import type {
 import { isBlockingExtensionUiRequest } from "@/lib/browser-notifications";
 import { normalizeToolCalls } from "@/lib/normalize";
 import { isPromptRejectedError, sendAgentCommand } from "@/lib/agent-client";
+import { PromptAdmission } from "./prompt-admission";
 import {
   deleteSessionViewSnapshot,
   getSessionViewSnapshot,
@@ -27,6 +28,7 @@ import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { RemoteWorkspace } from "@/lib/remote-workspace";
 import { mergeSessionStats, type SessionFileStats } from "@/lib/session-stats";
 import { userMessageKey } from "@/lib/prompt-recovery";
+import { agentEventSource } from "@/lib/stream-budget";
 import { AgentEventConnection } from "@/lib/agent-event-connection";
 import { isSystemMessageEvent } from "@/lib/agent-event-wire";
 import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
@@ -80,6 +82,15 @@ interface CompactCommandResult {
 
 interface LastAssistantTextResponse {
   text?: string;
+}
+
+// Identity outlives admission (e.g. agent_end can precede prompt_done).
+type PromptRun = { admission?: PromptAdmission };
+
+function endAdmission(run: PromptRun) {
+  const admission = run.admission;
+  run.admission = undefined;
+  admission?.close();
 }
 
 type AgentStateResponse = {
@@ -375,7 +386,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const agentRunningRef = useRef(false);
   const sdkAgentActiveRef = useRef(false);
   const rpcPromptPendingRef = useRef(false);
-  const notifiedPromptRunIdRef = useRef(-1);
+  const notifiedPromptRunIdRef = useRef<PromptRun | null>(null);
   const bashRunningRef = useRef(false);
   const bashRecoveryIdRef = useRef(0);
   const handleAgentEventRef = useRef<((event: AgentEvent) => void) | null>(null);
@@ -393,7 +404,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const thinkingLevelOverrideRef = useRef<ConcreteThinkingLevel | null>(null);
   const thinkingLevelPinsRef = useRef<Record<string, string>>({});
   const defaultThinkingLevelRef = useRef<ConcreteThinkingLevel | null>(null);
-  const promptRunIdRef = useRef(0);
+  const promptRunIdRef = useRef<PromptRun>({});
   const agentStartVersionRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
   const modelSwitchPendingRef = useRef(false);
@@ -420,7 +431,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   if (!eventConnectionRef.current) {
     eventConnectionRef.current = new AgentEventConnection({
-      createSource: (sid) => new EventSource(`/api/agent/${encodeURIComponent(sid)}/events`),
+      createSource: (sid) => agentEventSource(`/api/agent/${encodeURIComponent(sid)}/events`),
       onEvent: (event) => handleAgentEventRef.current?.(event as AgentEvent),
       shouldMaintain: (sid) => (
         sessionHookMountedRef.current
@@ -548,7 +559,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (showLoading) setLoading(true);
       const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tree: "summary" });
       if (options?.force) params.set("force", "1");
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?${params}`);
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?${params}`, {
+        signal: AbortSignal.timeout(30_000),
+      });
       if (res.status === 404) {
         if (showLoading) {
           setData(null);
@@ -1051,7 +1064,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return wasRunning;
   }, []);
 
-  const notifyPromptStage = useCallback((runId: number) => {
+  const notifyPromptStage = useCallback((runId: PromptRun) => {
     if (notifiedPromptRunIdRef.current === runId) return false;
     notifiedPromptRunIdRef.current = runId;
     onAgentEnd?.();
@@ -1126,7 +1139,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const stillCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
       && promptRunIdRef.current === runId && agentStartVersionRef.current === started;
     // A queued continuation can start a new run while history reloads.
-    if (!stillCurrent()) return;
+    if (!stillCurrent() || runId.admission?.awaitingAdmission) return;
+    endAdmission(runId);
     try {
       if (sid) await loadSession(sid);
     } finally {
@@ -1146,16 +1160,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [loadSession, notifyPromptStage, onAgentEnd, scheduleEventStreamClose, settleUiStage]);
 
-  const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
+  const waitForPromptSettlement = useCallback(async (sid: string, runId = promptRunIdRef.current) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
     const startedAt = Date.now();
 
     while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
-      if (runId !== undefined && promptRunIdRef.current !== runId) return;
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
+      const started = agentStartVersionRef.current;
       try {
         const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
         if (res.ok) {
           const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
+          if (promptRunIdRef.current !== runId || agentStartVersionRef.current !== started || stopRequestRef.current) return;
           const state = data.state;
           syncLiveModel(state);
           if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
@@ -1207,9 +1223,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const reconcileAgentState = useCallback(async (sid: string, afterStop = false): Promise<boolean> => {
     if (sessionIdRef.current !== sid || (!afterStop && (!agentRunningRef.current || stopRequestRef.current?.sid === sid))) return false;
     const runId = promptRunIdRef.current;
+    // An idle wrapper is expected while the prompt is connecting or uploading.
+    if (!afterStop && runId.admission?.awaitingAdmission) return false;
     const started = agentStartVersionRef.current;
     try {
-      const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
+      const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`, { signal: AbortSignal.timeout(5_000) });
       if (!res.ok) return false;
       const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
       // Replays can start a new SDK run without a new browser prompt. Don't
@@ -1287,6 +1305,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "connected": {
         dispatch({ type: "end" });
         if (event.isStreaming === true) {
+          if (promptRunIdRef.current.admission?.preparing) endAdmission(promptRunIdRef.current);
           cancelEventStreamGrace();
           sdkAgentActiveRef.current = true;
           agentRunningRef.current = true;
@@ -1296,6 +1315,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "agent_start":
+        if (promptRunIdRef.current.admission?.preparing || sdkAgentActiveRef.current) endAdmission(promptRunIdRef.current);
+        else promptRunIdRef.current.admission?.observeStart();
         agentStartVersionRef.current += 1;
         cancelEventStreamGrace();
         sdkAgentActiveRef.current = true;
@@ -1305,6 +1326,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         dispatch({ type: "start" });
         break;
       case "agent_end":
+        if (!promptRunIdRef.current.admission?.preparing) endAdmission(promptRunIdRef.current);
         // One logical prompt can emit multiple agent_end events before retrying,
         // compacting, or continuing messages queued by extension handlers.
         // Keep the stream open until prompt_done/agent_settled and the idle grace.
@@ -1330,6 +1352,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         break;
       case "agent_settled": {
+        if (!promptRunIdRef.current.admission?.preparing) endAdmission(promptRunIdRef.current);
         const agentWasActive = sdkAgentActiveRef.current;
         sdkAgentActiveRef.current = false;
         if (!agentWasActive || rpcPromptPendingRef.current) break;
@@ -1347,6 +1370,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "prompt_done":
         {
           const runId = promptRunIdRef.current;
+          if (runId.admission?.preparing) break;
+          endAdmission(runId);
           const promptWasPending = rpcPromptPendingRef.current;
           rpcPromptPendingRef.current = false;
           optimisticUserMessageKeyRef.current = null;
@@ -1547,7 +1572,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
     const trimmedMessage = message.trim();
     if (!trimmedMessage && !images?.length) return;
-    if (agentRunningRef.current || bashRunningRef.current) {
+    if (!sessionHookMountedRef.current || agentRunningRef.current || bashRunningRef.current || stopRequestRef.current) {
       restoreSubmission(message, images, composerDraftKey);
       return;
     }
@@ -1570,23 +1595,29 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const compactingSid = sessionIdRef.current;
     if (isCompactingRef.current && compactingSid) {
       const queuedImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+      let dispatched = false;
       try {
         // The queued turn starts after compaction; keep its events flowing.
         cancelEventStreamGrace();
         await ensureEventsConnected(compactingSid);
+        if (!sessionHookMountedRef.current || sessionIdRef.current !== compactingSid || stopRequestRef.current) {
+          restoreSubmission(message, images, composerDraftKey);
+          return;
+        }
+        dispatched = true;
         await sendAgentCommand(compactingSid, {
           type: "prompt",
           message,
           ...(queuedImages?.length ? { images: queuedImages } : {}),
         });
       } catch (e) {
-        if (isPromptRejectedError(e)) restoreSubmission(message, images, composerDraftKey);
+        if (!dispatched || isPromptRejectedError(e)) restoreSubmission(message, images, composerDraftKey);
         addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
       }
       return;
     }
 
-    const promptRunId = promptRunIdRef.current + 1;
+    const promptRunId: PromptRun = {};
     cancelEventStreamGrace();
     rpcPromptPendingRef.current = true;
 
@@ -1611,13 +1642,37 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     let sentSessionId: string | null = null;
     let promptRequestStarted = false;
+    const rollback = () => {
+      restoreSubmission(message, images, composerDraftKey);
+      if (promptRunIdRef.current !== promptRunId) return;
+      promptRunId.admission = undefined;
+      // Do not cache an unsent bubble on unmount, or remove an older same-text turn.
+      messagesRef.current = messagesRef.current.filter((msg) => msg !== userMsg);
+      if (!sessionHookMountedRef.current) return;
+      setMessages((prev) => prev.filter((msg) => msg !== userMsg));
+      optimisticUserMessageKeyRef.current = null;
+      rpcPromptPendingRef.current = false;
+      pendingScrollToUserRef.current = false;
+      setPromptAnchorActive(false);
+      if (!sdkAgentActiveRef.current) settleUiStage();
+    };
+    const admission = new PromptAdmission(rollback);
+    promptRunId.admission = admission;
+    const current = (sid: string | null) => sessionHookMountedRef.current && promptRunIdRef.current === promptRunId
+      && sessionIdRef.current === sid && (!sessionPropIdRef.current || sessionPropIdRef.current === sid);
+    const preparing = (sid: string | null) => {
+      if (admission.preparing && current(sid)) return true;
+      admission.close();
+      return false;
+    };
 
     try {
       if (isNew && newSessionCwd) {
         const selectedModel = newSessionModel;
         const existingSid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
+        if (!preparing(existingSid)) return;
         const sid = existingSid ?? await ensureNewSession();
-
+        if (!preparing(sid)) return;
         if (!sid) throw new Error("Unable to create a session for the prompt");
         sentSessionId = sid;
         if (selectedModel) {
@@ -1626,63 +1681,55 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             await sendAgentCommand(sid, { type: "set_model", provider: selectedModel.provider, modelId: selectedModel.modelId });
           }
         }
-        await ensureEventsConnected(sid);
-        promptRequestStarted = true;
-        await sendAgentCommand(sid, {
-          type: "prompt",
-          message,
-          ...(piImages?.length ? { images: piImages } : {}),
-        });
-        promoteNewSession(1, message);
       } else if (session) {
         sentSessionId = session.id;
-        await ensureEventsConnected(session.id);
-        promptRequestStarted = true;
-        await sendAgentCommand(session.id, {
-          type: "prompt",
-          message,
-          ...(piImages?.length ? { images: piImages } : {}),
-        });
       } else {
         throw new Error("No active session for the prompt");
       }
+      if (!preparing(sentSessionId)) return;
+      await ensureEventsConnected(sentSessionId);
+      if (!preparing(sentSessionId)) return;
+      admission.dispatch(sentSessionId);
+      promptRequestStarted = true;
+      await sendAgentCommand(sentSessionId, {
+        type: "prompt",
+        message,
+        ...(piImages?.length ? { images: piImages } : {}),
+      }, { timeoutMs: 60_000 });
+      if (!current(sentSessionId)) return admission.close();
+      admission.accept();
+      if (isNew) promoteNewSession(1, message);
       if (isSlashCommandPrompt && sentSessionId) {
         void waitForPromptSettlement(sentSessionId, promptRunId);
       }
     } catch (e) {
-      console.error("Failed to send message:", e);
+      if (!promptRequestStarted && !admission.preparing) return;
       const definitivelyRejected = !promptRequestStarted || isPromptRejectedError(e);
       // A transport/proxy failure after dispatch is ambiguous: the server may
       // have accepted the prompt before the response was lost. Keep SSE alive
       // until server state confirms the run is idle.
       if (!definitivelyRejected && sentSessionId) {
+        admission.unconfirmed();
+        if (!current(sentSessionId)) return;
+        addNotice({ type: "error", message: "Prompt delivery unknown. Check the session before resending." });
         void waitForPromptSettlement(sentSessionId, promptRunId);
         return;
       }
-      rpcPromptPendingRef.current = false;
-      setMessages((prev) => {
-        const optimisticIndex = prev.lastIndexOf(userMsg);
-        return optimisticIndex === -1
-          ? prev
-          : [...prev.slice(0, optimisticIndex), ...prev.slice(optimisticIndex + 1)];
-      });
+      admission.close();
+      if (promptRequestStarted) rollback();
+      if (!current(sentSessionId)) return;
       addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
-      restoreSubmission(message, images, composerDraftKey);
-      optimisticUserMessageKeyRef.current = null;
       // Rejection only describes this submission. Another tab or an event we
       // missed may still have a real run active for the same session, so keep
       // its SSE connection until server state says the wrapper is idle.
       if (sentSessionId) {
-        void reconcileAgentState(sentSessionId);
+        if (agentRunningRef.current) void reconcileAgentState(sentSessionId);
+        else void reconcileAgentState(sentSessionId, true);
         return;
       }
-      agentRunningRef.current = false;
       closeEvents();
-      setAgentRunning(false);
-      setAgentPhase(null);
-      dispatch({ type: "end" });
     }
-  }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, reconcileAgentState, restoreSubmission]);
+  }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, cancelEventStreamGrace, closeEvents, composerDraftKey, reconcileAgentState, restoreSubmission, settleUiStage]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (agentRunningRef.current || bashRunningRef.current) return;
@@ -1713,17 +1760,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   executeBashRef.current = executeBash;
 
   const handleAbort = useCallback(async () => {
+    if (!sessionHookMountedRef.current) return;
+    const runId = promptRunIdRef.current;
+    const abortingBash = bashRunningRef.current;
+    const admission = abortingBash ? undefined : runId.admission;
+    if (admission?.preparing) return admission.close();
     const sid = sessionIdRef.current;
     if (!sid || stopRequestRef.current?.sid === sid) return;
     const request = { sid };
-    const runId = promptRunIdRef.current;
-    const abortingBash = bashRunningRef.current;
     const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
       && stopRequestRef.current === request && promptRunIdRef.current === runId;
     stopRequestRef.current = request;
-    setStoppingSessionId(sid);
-    try {
-      const stopped = await sendAgentCommand<{ historyActionsIdle?: boolean }>(sid, { type: abortingBash ? "abort_bash" : "abort" });
+    const abort = async (signal?: AbortSignal) => {
+      if (!isCurrent() || (!abortingBash && !agentRunningRef.current)) return;
+      const stopped = await sendAgentCommand<{ historyActionsIdle?: boolean }>(sid,
+        { type: abortingBash ? "abort_bash" : "abort" }, { signal, timeoutMs: 5_000 });
       if (!abortingBash) {
         // If SSE settled the UI and Stop confirms the server is idle, no second
         // HTTP request (or transcript projection) is needed to unlock actions.
@@ -1735,6 +1786,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (!isCurrent() || await reconcileAgentState(sid, true)) break;
         }
       }
+    };
+    setStoppingSessionId(sid);
+    try {
+      if (admission) await admission.stop(sid, abort);
+      else await abort();
     } catch (e) {
       if (isCurrent()) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -2047,32 +2103,36 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     behavior: "steer" | "followUp",
     images?: AttachedImage[],
   ) => {
-    const sid = sessionIdRef.current;
+    const run = promptRunIdRef.current;
     const restore = () => restoreSubmission(message, images, composerDraftKey);
-    if (!sid) {
-      restore();
-      addNotice({ type: "error", message: "No active session for the queued message" });
-      return;
-    }
-    const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
-    try {
-      await sendAgentCommand(sid, {
-        type: "prompt",
-        message,
-        streamingBehavior: behavior,
-        ...(piImages?.length ? { images: piImages } : {}),
-      });
-    } catch (e) {
-      console.error("Failed to submit streaming prompt:", e);
-      // A transport failure after dispatch is ambiguous: the server may have
-      // accepted the queued prompt before the response was lost. Restoring in
-      // that case would invite a duplicate turn.
-      if (isPromptRejectedError(e)) restore();
-      addNotice({
-        type: "error",
-        message: e instanceof Error ? e.message : String(e),
-      });
-    }
+    const send = async (sid: string) => {
+      if (!sessionHookMountedRef.current || promptRunIdRef.current !== run || sessionIdRef.current !== sid
+        || (sessionPropIdRef.current && sessionPropIdRef.current !== sid) || stopRequestRef.current) {
+        restore();
+        return false;
+      }
+      const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+      try {
+        await sendAgentCommand(sid, {
+          type: "prompt",
+          message,
+          streamingBehavior: behavior,
+          ...(piImages?.length ? { images: piImages } : {}),
+        }, { timeoutMs: 60_000 });
+        return true;
+      } catch (e) {
+        if (isPromptRejectedError(e)) restore();
+        if (sessionHookMountedRef.current && sessionIdRef.current === sid) {
+          addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+        }
+        return false;
+      }
+    };
+    if (stopRequestRef.current || !agentRunningRef.current) return restore();
+    if (run.admission) return run.admission.enqueue(send, restore);
+    const sid = sessionIdRef.current;
+    if (sid) await send(sid);
+    else restore();
   }, [addNotice, composerDraftKey, restoreSubmission]);
 
   const handleSteer = useCallback(async (message: string, images?: AttachedImage[]) => {
@@ -2167,6 +2227,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (activeSessionId !== sid || result?.recreated) {
         cancelEventStreamGrace();
         closeEvents();
+        endAdmission(promptRunIdRef.current);
         sessionIdRef.current = activeSessionId;
         if (result?.recreated && sessionPropIdRef.current === activeSessionId) {
           maintainEventsConnected(activeSessionId);
@@ -2323,6 +2384,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     return () => {
       sessionHookMountedRef.current = false;
+      endAdmission(promptRunIdRef.current);
       const abandonedDraftKey = isNew ? newSessionDraftKey : null;
       if (abandonedDraftKey) {
         queueMicrotask(() => {

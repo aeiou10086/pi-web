@@ -76,6 +76,20 @@ function scheduleCleanup(id: string, record: TerminalRecord): void {
   record.cleanupTimer.unref?.();
 }
 
+// A mounted panel without a stream (hidden or waiting for a connection
+// slot) must not lose its PTY, or an exited shell's bounded final snapshot.
+// Refresh only the existing record. Never create or relaunch a shell.
+export function renewTerminalLease(id: string): boolean {
+  const record = registry().get(id);
+  if (!record) return false;
+  if (record.cleanupTimer) {
+    clearTimeout(record.cleanupTimer);
+    record.cleanupTimer = null;
+    scheduleCleanup(id, record);
+  }
+  return true;
+}
+
 function dimension(value: number, fallback: number): number {
   return Math.min(1000, Math.max(2, Number.isFinite(value) ? Math.floor(value) : fallback));
 }

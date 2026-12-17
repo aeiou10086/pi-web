@@ -1,3 +1,4 @@
+import { registerShutdownStream } from "@/lib/agent-event-stream";
 import { hasTerminal, subscribeTerminal, type TerminalEvent } from "@/lib/terminal-manager";
 
 export const dynamic = "force-dynamic";
@@ -23,6 +24,7 @@ export async function GET(
       const cleanup = (closeController: boolean) => {
         if (closed) return;
         closed = true;
+        unregister();
         if (heartbeat) clearInterval(heartbeat);
         unsubscribe?.();
         req.signal.removeEventListener("abort", abort);
@@ -30,6 +32,10 @@ export async function GET(
           try { controller.close(); } catch { /* already closed */ }
         }
       };
+      const unregister = registerShutdownStream(() => {
+        cleanup(false);
+        controller.error(new Error("pi-web server shutting down"));
+      });
       const abort = () => cleanup(true);
       const send = (event: TerminalEvent) => {
         if (closed) return;

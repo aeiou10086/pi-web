@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getTerminalCwd, killTerminal, resizeTerminal, writeTerminal } from "@/lib/terminal-manager";
+import { getTerminalCwd, killTerminal, renewTerminalLease, resizeTerminal, writeTerminal } from "@/lib/terminal-manager";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -19,6 +19,9 @@ export async function POST(
   try {
     const { id } = await params;
     const body = await req.json() as { type?: unknown; data?: unknown; cols?: unknown; rows?: unknown };
+    if (body.type === "keep_alive") {
+      return NextResponse.json({ renewed: renewTerminalLease(id) });
+    }
     if (body.type === "input" && typeof body.data === "string" && body.data.length <= 64 * 1024) {
       return writeTerminal(id, body.data)
         ? NextResponse.json({ success: true })

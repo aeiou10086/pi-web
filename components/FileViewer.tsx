@@ -9,6 +9,7 @@ import {
 import { vs } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import ReactMarkdown from "react-markdown";
+import { reserveStream } from "@/lib/stream-budget";
 import { useTheme } from "@/hooks/useTheme";
 import {
   DOCX_PREVIEW_MAX_BYTES,
@@ -1093,8 +1094,17 @@ export function FileViewer({
   initialState,
   initialPage,
   onStateChange,
-  watchEnabled = true,
+  watchEnabled: requested = true,
 }: Props) {
+  const [hasSlot, setHasSlot] = useState(false);
+  useEffect(() => {
+    if (!requested) return;
+    return reserveStream("panel", () => {
+      setHasSlot(true);
+      return () => setHasSlot(false);
+    });
+  }, [requested]);
+  const watchEnabled = requested && hasSlot;
   if (isImagePath(filePath)) {
     return <ImageViewer filePath={filePath} cwd={cwd} sourceSessionId={sourceSessionId} watchEnabled={watchEnabled} />;
   }

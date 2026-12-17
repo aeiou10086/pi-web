@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { useI18n } from "@/hooks/useI18n";
+import { reserveStream } from "@/lib/stream-budget";
 import { createTerminalWriter, terminalRequest } from "@/lib/terminal-client";
 import type { TerminalEvent } from "@/lib/terminal-manager";
 import type { TerminalTab } from "./terminal-tab-state";
@@ -23,6 +24,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   const terminalRef = useRef<Terminal | null>(null);
   const startRef = useRef<Promise<void>>(Promise.resolve());
   const writerRef = useRef<ReturnType<typeof createTerminalWriter> | null>(null);
+  const streamRef = useRef<{ activate(): () => void } | null>(null);
   const callbacksRef = useRef({ onClosed, onCloseError });
   callbacksRef.current = { onClosed, onCloseError };
   const [status, setStatus] = useState<"connecting" | "ready" | "exited" | "error">("connecting");
@@ -34,9 +36,12 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     const container = containerRef.current;
     if (!container) return;
     let disposed = false;
+    let started = false;
+    let hasSlot = false;
     let events: EventSource | null = null;
     let offset: number | undefined;
     let connected = false;
+    let parked = false;
     let exited = false;
     let inputFailed = false;
     setStatus("connecting");
@@ -82,7 +87,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     });
     writerRef.current = writer;
     const onData = terminal.onData((data) => {
-      if (connected && !exited && !inputFailed) writer.write(data);
+      if ((connected || parked) && !exited && !inputFailed && container.offsetWidth && container.offsetHeight) writer.write(data);
     });
     const fitAndResize = () => {
       if (!container.offsetWidth || !container.offsetHeight) return;
@@ -95,7 +100,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     resizeObserver.observe(container);
 
     const connect = () => {
-      if (disposed || exited || !navigator.onLine) return;
+      if (!started || !hasSlot || disposed || exited || !navigator.onLine) return;
       events?.close();
       events = new EventSource(`/api/terminal/${encodeURIComponent(id)}/events${offset === undefined ? "" : `?after=${offset}`}`);
       events.onmessage = (message) => {
@@ -115,6 +120,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
         }
       };
       events.onopen = () => {
+        parked = false;
         connected = true;
         if (inputFailed) return;
         terminal.options.disableStdin = false;
@@ -125,6 +131,7 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       };
       events.onerror = () => {
         if (disposed || exited) return;
+        parked = false;
         connected = false;
         terminal.options.disableStdin = true;
         setStatus(events?.readyState === EventSource.CLOSED ? "error" : "connecting");
@@ -143,6 +150,8 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
           body: JSON.stringify({ id, cwd, cols: terminal.cols, rows: terminal.rows }),
         });
       }
+      if (disposed) return;
+      started = true;
       connect();
     })().catch((reason: Error) => {
       if (disposed) return;
@@ -151,11 +160,43 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     });
 
     const pageHide = () => {
+      parked = false;
       connected = false;
       terminal.options.disableStdin = true;
       events?.close();
-      if (!exited && !inputFailed) setStatus("connecting");
+      if (!disposed && !exited && !inputFailed) setStatus("connecting");
     };
+    // Keep the shell, not the socket. Reconnect from the last output offset
+    // on activation. No input or shell creation is retried by the heartbeat.
+    streamRef.current = {
+      activate() {
+        hasSlot = true;
+        connect();
+        return () => {
+          // Parking is not a transport failure. Input uses a separate ordered
+          // POST to this same PTY: don't drop keys typed immediately as a
+          // previously connected panel becomes visible and awaits its slot.
+          hasSlot = false;
+          parked = (connected || parked) && !exited && !inputFailed;
+          connected = false;
+          events?.close();
+          if (parked && !disposed) setStatus("connecting");
+        };
+      },
+    };
+    let renewing = false;
+    const heartbeat = setInterval(async () => {
+      if (disposed || !started || connected || exited || renewing || !navigator.onLine) return;
+      renewing = true;
+      try {
+        await terminalRequest(`/api/terminal/${encodeURIComponent(id)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "keep_alive" }),
+        });
+      } catch { /* reconnect reports an expired terminal */ }
+      finally { renewing = false; }
+    }, 30_000);
     const pageShow = (event: PageTransitionEvent) => { if (event.persisted) connect(); };
     window.addEventListener("pagehide", pageHide);
     window.addEventListener("pageshow", pageShow);
@@ -163,6 +204,8 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     window.addEventListener("online", connect);
     return () => {
       disposed = true;
+      streamRef.current = null;
+      clearInterval(heartbeat);
       events?.close();
       void writer.stop();
       resizeObserver.disconnect();
@@ -178,8 +221,11 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
   }, [id, cwd, restored, reconnectKey]);
 
   useEffect(() => {
-    if (active) terminalRef.current?.focus();
-  }, [active]);
+    const stream = streamRef.current;
+    if (!active || !stream) return;
+    terminalRef.current?.focus();
+    return reserveStream("panel", () => stream.activate());
+  }, [active, id, cwd, restored, reconnectKey]);
 
   useEffect(() => {
     if (!tab.closing) return;

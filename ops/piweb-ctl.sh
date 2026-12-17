@@ -218,7 +218,18 @@ do_test() {
   ensure_node
   local out="$PIWEB_HOME/logs/test-$ROLE.log" fails="$PIWEB_HOME/logs/test-$ROLE.failures" base="$PIWEB_HOME/test-baseline.failures" rc=0
   if [ "$ROLE" = staging ]; then
-    local suite
+    local suite peer
+    # Exercise both real SDK installs with synthetic data only. A deliberate
+    # SDK upgrade can change the prefix, so compare only like versions.
+    peer=$(tr -d '\n' < "$PIWEB_HOME/prod.src")
+    if [ -f "$SRC/lib/stable-pi-docs.test.mjs" ]; then
+      if node -e 'const version = dir => require(dir + "/node_modules/@earendil-works/pi-coding-agent/package.json").version; process.exit(version(process.argv[1]) === version(process.argv[2]) ? 0 : 1)' "$SRC" "$peer"; then
+        info "检查两个 SDK 的续跑请求前缀（离线）"
+        (cd "$SRC" && PIWEB_TEST_SDK_PEER="$peer" node --experimental-strip-types --test --test-timeout=40000 lib/stable-pi-docs.test.mjs)
+      else
+        info "⚠ SDK 版本不同或缺失，需单独确认缓存迁移成本"
+      fi
+    fi
     for suite in "$SRC"/ops/piweb-*.test.py; do
       if [ -f "$suite" ]; then python3 -B "$suite"; fi
     done

@@ -61,7 +61,11 @@ test("list versions expose idle session creation, rename and deletion to other w
   const url = `http://localhost/api/sessions/${sessionId}`;
   const renamed = await renameSession(new Request(url, { method: "PATCH", body: JSON.stringify({ name: "Renamed elsewhere" }) }), context);
   assert.equal(renamed.status, 200);
-  const poll = await (await getRunningSessions()).json();
+  const runningRequest = new Request("http://localhost/api/agent/running");
+  const poll = await (await getRunningSessions(runningRequest)).json();
+  assert.equal(poll.switchResumeCandidates, undefined);
+  const forSwitch = await (await getRunningSessions(new Request(`${runningRequest.url}?forSwitch=1`))).json();
+  assert.deepEqual(forSwitch.switchResumeCandidates, []);
   assert.deepEqual(poll.runningSessionIds, []);
   assert.ok(poll.sessionListVersion > created.sessionListVersion);
   const updated = await list();
@@ -73,7 +77,7 @@ test("list versions expose idle session creation, rename and deletion to other w
   const deleted = await list();
   assert.ok(deleted.sessionListVersion > updated.sessionListVersion);
   assert.deepEqual(deleted.sessions, []);
-  assert.equal((await (await getRunningSessions()).json()).sessionListVersion, deleted.sessionListVersion);
+  assert.equal((await (await getRunningSessions(runningRequest)).json()).sessionListVersion, deleted.sessionListVersion);
 });
 
 test("session listing returns a gzip-compressed response when the client accepts it", async (t) => {
@@ -133,7 +137,8 @@ test("deleting an unpersisted session shuts down its runtime and invalidates cac
         globalThis.__piSessions.delete(id);
       },
     });
-    const before = (await (await getRunningSessions()).json()).sessionListVersion;
+    const runningRequest = new Request("http://localhost/api/agent/running");
+    const before = (await (await getRunningSessions(runningRequest)).json()).sessionListVersion;
     const response = await deleteSession(
       new Request(`http://localhost/api/sessions/${id}`, { method: "DELETE" }),
       { params: Promise.resolve({ id }) },
@@ -145,7 +150,7 @@ test("deleting an unpersisted session shuts down its runtime and invalidates cac
     assert.equal(globalThis.__piSessions.has(id), false);
     assert.equal(globalThis.__piSessionPathCache.has(id), false);
     assert.equal([...globalThis.__piPathToSessionIdCache.values()].includes(id), false);
-    assert.ok((await (await getRunningSessions()).json()).sessionListVersion > before);
+    assert.ok((await (await getRunningSessions(runningRequest)).json()).sessionListVersion > before);
     await assert.rejects(readFile(filePath), { code: "ENOENT" });
   }
 });

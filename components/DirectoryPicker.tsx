@@ -53,6 +53,9 @@ interface SavedEndpoint {
   sshCommand?: string;
   remoteCwd?: string;
   note?: string;
+  source?: "saved" | "ssh-config";
+  alias?: string;
+  deletable?: boolean;
 }
 
 interface Props {
@@ -205,6 +208,29 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
     const candidate = pathInput.trim();
     if (candidate) void navigateTo(candidate);
   };
+  const forgetEndpoint = useCallback(async (key: string) => {
+    try {
+      const res = await fetch(`/api/remote/endpoints?key=${encodeURIComponent(key)}`, { method: "DELETE" });
+      if (!res.ok) return;
+      const refreshed = await fetch("/api/remote/endpoints")
+        .then((r) => r.json().catch(() => ({})))
+        .then((d: { endpoints?: SavedEndpoint[] }) => d.endpoints ?? [])
+        .catch(() => null);
+      if (refreshed) setEndpoints(refreshed);
+      else setEndpoints((prev) => prev.filter((endpoint) => endpoint.key !== key));
+      if (selectedEndpoint === key) setSelectedEndpoint(null);
+    } catch {
+      // Deleting a history record is best-effort; keep the list as-is on failure.
+    }
+  }, [selectedEndpoint]);
+
+  const savedEndpoints = endpoints.filter((endpoint) => endpoint.source !== "ssh-config");
+  const sshConfigEndpoints = endpoints.filter((endpoint) => endpoint.source === "ssh-config");
+  const selectEndpoint = (endpoint: SavedEndpoint) => {
+    setSelectedEndpoint(endpoint.key);
+    setRemoteCwdInput(endpoint.remoteCwd ?? "");
+    if (endpoint.alias) setAliasInput(endpoint.alias);
+  };
   const hasUncommittedPath = pathInput.trim() !== currentPath;
   const canSelect = Boolean(currentPath) && !hasUncommittedPath && !busy;
   const canNavigateUp = Boolean(parentDirectory) || isWindowsDriveRoot(currentPath);
@@ -269,27 +295,49 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
         {mode === "remote" && (
           <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "auto", padding: "10px 14px", gap: 8 }}>
             {endpointsLoading ? (
-              <div style={{ color: "var(--text-dim)", fontSize: 11 }}>加载已保存的远程端点…</div>
-            ) : endpoints.length > 0 ? (
+              <div style={{ color: "var(--text-dim)", fontSize: 11 }}>加载远程端点…</div>
+            ) : endpoints.length === 0 ? (
+              <div style={{ color: "var(--text-dim)", fontSize: 11 }}>暂无远程端点：~/.ssh/config 里没有可用主机，也没有保存过连接。</div>
+            ) : (
               <div>
-                <div style={{ color: "var(--text-muted)", fontSize: 11, marginBottom: 6 }}>已保存的远程端点</div>
-                {endpoints.map((endpoint) => (
-                  <button
-                    key={endpoint.key}
-                    type="button"
-                    onClick={() => {
-                      setSelectedEndpoint(endpoint.key);
-                      if (endpoint.remoteCwd) setRemoteCwdInput(endpoint.remoteCwd);
-                    }}
-                    style={{ width: "100%", textAlign: "left", padding: "6px 8px", marginBottom: 4, border: "1px solid var(--border)", borderRadius: 5, background: selectedEndpoint === endpoint.key ? "var(--bg-hover)" : "none", color: "var(--text)", cursor: "pointer", fontSize: 11, fontFamily: "var(--font-mono)" }}
-                  >
-                    <span style={{ fontWeight: 600 }}>{endpoint.key}</span>
-                    {endpoint.note ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.note}</span> : null}
-                    {endpoint.remoteCwd ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.remoteCwd}</span> : null}
-                  </button>
-                ))}
+                <div style={{ color: "var(--text-muted)", fontSize: 11, marginBottom: 2 }}>远程端点</div>
+                <div style={{ color: "var(--text-dim)", fontSize: 10, marginBottom: 6 }}>
+                  主数据来自 ~/.ssh/config（自动同步）；不在 config 里的历史端点可点 × 删除
+                </div>
+                {[...sshConfigEndpoints, ...savedEndpoints].map((endpoint) => {
+                  const isHistory = endpoint.source !== "ssh-config";
+                  return (
+                    <div key={endpoint.key} style={{ display: "flex", alignItems: "stretch", gap: 4, marginBottom: 4 }}>
+                      <button
+                        type="button"
+                        title={endpoint.sshCommand}
+                        onClick={() => selectEndpoint(endpoint)}
+                        style={{ flex: 1, minWidth: 0, textAlign: "left", padding: "6px 8px", border: "1px solid var(--border)", borderRadius: 5, background: selectedEndpoint === endpoint.key ? "var(--bg-hover)" : "none", color: "var(--text)", cursor: "pointer", fontSize: 11, fontFamily: "var(--font-mono)" }}
+                      >
+                        <span style={{ fontWeight: 600 }}>{endpoint.alias ?? endpoint.key}</span>
+                        {endpoint.alias ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.key}</span> : null}
+                        {endpoint.note ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.note}</span> : null}
+                        {endpoint.remoteCwd ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.remoteCwd}</span> : null}
+                        <span style={{ color: isHistory ? "#b45309" : "var(--text-dim)", fontSize: 10 }}>
+                          {"  "}{isHistory ? "历史" : "config"}
+                        </span>
+                      </button>
+                      {endpoint.deletable && (
+                        <button
+                          type="button"
+                          title="从历史端点中删除（不影响 ~/.ssh/config）"
+                          aria-label={`删除端点 ${endpoint.key}`}
+                          onClick={() => void forgetEndpoint(endpoint.key)}
+                          style={{ width: 26, padding: 0, border: "1px solid var(--border)", borderRadius: 5, background: "none", color: "var(--text-dim)", cursor: "pointer", fontSize: 13, lineHeight: 1 }}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ) : null}
+            )}
 
             <form onSubmit={(event) => void submitRemote(event)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <input type="text" value={aliasInput} onChange={(event) => setAliasInput(event.target.value)} placeholder="ssh 别名（~/.ssh/config，可选）" style={fieldStyle} />

@@ -44,6 +44,7 @@ function MarkdownImage({
 
 export function MarkdownBody({ children, className, isStreaming, cwd, onOpenFile }: MarkdownBodyProps) {
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
+  const selfOrigin = typeof window === "undefined" ? undefined : window.location.origin;
   // Stable renderer identities keep stateful blocks mounted across message hover updates.
   const components = useMemo<Components>(() => ({
     code({ className, children, ...props }) {
@@ -77,7 +78,7 @@ export function MarkdownBody({ children, className, isStreaming, cwd, onOpenFile
     a({ href, children, ...props }) {
       // `node` is react-markdown metadata, not a DOM attribute.
       delete props.node;
-      const filePath = onOpenFile ? resolveLocalFileHref(href, cwd) : null;
+      const filePath = onOpenFile ? resolveLocalFileHref(href, cwd, cwd, selfOrigin) : null;
       const openFile = onOpenFile;
       if (!filePath || !openFile) {
         return (
@@ -115,7 +116,7 @@ export function MarkdownBody({ children, className, isStreaming, cwd, onOpenFile
         </div>
       );
     },
-  }), [cwd, isStreaming, onOpenFile]);
+  }), [cwd, isStreaming, onOpenFile, selfOrigin]);
 
   return (
     <div className={["markdown-body", className].filter(Boolean).join(" ")}>

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 const jitiSource = async (url) => (await readFile(url, "utf8")).replace(/\r\n/g, "\n");
 const source = await jitiSource(new URL("./useAgentSession.ts", import.meta.url));
@@ -68,7 +70,70 @@ test("a rejected submission preserves a different run reported by the server", (
   assert.match(reconcileSource, /sessionIdRef\.current !== sid/);
   assert.match(reconcileSource, /if \(busy\) \{[\s\S]*?sdkAgentActiveRef\.current = Boolean\(state\.isStreaming\)/);
   assert.match(reconcileSource, /rpcPromptPendingRef\.current = Boolean\(state\.isPromptRunning\)/);
-  assert.match(reconcileSource, /if \(!agentRunningRef\.current\) return;[\s\S]*?finishPromptWithoutStream/);
+  assert.match(reconcileSource, /if \(!agentRunningRef\.current\) return true;[\s\S]*?finishPromptWithoutStream/);
+});
+
+function stopHarness(overrides = {}) {
+  const start = source.indexOf("  const handleAbort = useCallback");
+  const end = source.indexOf("  const handleFork = useCallback", start);
+  const events = [];
+  const state = {
+    sessionHookMountedRef: { current: true },
+    sessionIdRef: { current: "session-a" },
+    promptRunIdRef: { current: 1 },
+    agentRunningRef: { current: true },
+    bashRunningRef: { current: false },
+    stopRequestRef: { current: null },
+    setStoppingSessionId: (value) => events.push(value),
+    useCallback: (callback) => callback,
+    sendAgentCommand: async (id, { type }) => events.push(`${id}:${type}`),
+    reconcileAgentState: async (id, afterStop) => {
+      events.push(`reconcile:${id}:${afterStop}`);
+      return true;
+    },
+    delay: async (ms) => events.push(ms),
+    addNotice: ({ message }) => events.push(message),
+    Error,
+    ...overrides,
+  };
+  const stop = runInNewContext(stripTypeScriptTypes(`${source.slice(start, end)}\nhandleAbort`), state);
+  return { stop, events, state };
+}
+
+test("Stop shows a pending state immediately and reconciles on acknowledgement without waiting for SSE", async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const { stop, events, state } = stopHarness();
+  const send = state.sendAgentCommand;
+  state.sendAgentCommand = async (...args) => { await send(...args); await held; };
+  let probe = 0;
+  const reconcile = state.reconcileAgentState;
+  state.reconcileAgentState = async (...args) => { await reconcile(...args); return ++probe === 2; };
+
+  const stopped = stop();
+  await stop(); // Repeated Stop / Esc does not send a second abort.
+  assert.deepEqual(events, ["session-a", "session-a:abort"]);
+  release();
+  await stopped;
+  assert.deepEqual(events, ["session-a", "session-a:abort", "reconcile:session-a:true", 150, "reconcile:session-a:true", null]);
+});
+
+test("an idle Stop acknowledgement and a settled UI need no extra status request", async () => {
+  const { stop, events, state } = stopHarness({ sendAgentCommand: async () => ({ historyActionsIdle: true }) });
+  state.agentRunningRef.current = false;
+  await stop();
+  assert.deepEqual(events, ["session-a", null]);
+});
+
+test("a Stop response from an older run cannot reconcile a new prompt", async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const { stop, events, state } = stopHarness({ sendAgentCommand: () => held });
+  const stopped = stop();
+  state.promptRunIdRef.current++;
+  release();
+  await stopped;
+  assert.deepEqual(events, ["session-a", null]);
 });
 
 test("opening System or Tools lazily starts a dormant session without sending a prompt", () => {
@@ -191,7 +256,10 @@ test("first user messages expose both branch actions and edit before their own e
     source.indexOf("  const handleLeafChange = useCallback"),
   );
 
-  assert.match(chatWindowSource, /onFork=\{sessionBusy \|\| isNew \? undefined : handleFork\}/);
+  assert.match(chatWindowSource, /const historyActionsHidden = !stopping && \(sessionBusy \|\| isCompacting\)/);
+  assert.match(chatWindowSource, /onFork=\{historyActionsHidden \|\| isNew \? undefined : handleFork\}/);
+  assert.match(chatWindowSource, /onNavigate=\{historyActionsHidden \? undefined : handleNavigate\}/);
+  assert.match(chatWindowSource, /historyActionsStopping=\{stopping\}/);
   assert.doesNotMatch(chatWindowSource, /idx === 0 && msg\.role === "user"/);
   assert.doesNotMatch(chatWindowSource, /prevAssistantEntryId/);
   assert.match(navigateSource, /type: "navigate_tree",\s*targetId: entryId/);

@@ -13,6 +13,7 @@ import { sessionPathKey } from "./session-path";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 import { resolveProject, type ProjectInfo } from "./worktree";
 import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
+import { isRemoteAnchorDir, readRemoteWorkspaceSidecar, type RemoteWorkspace } from "./remote-workspace";
 import { listSessionsIncremental, type ScannedSessionInfo } from "./session-list-scanner";
 
 export { getAgentDir };
@@ -153,20 +154,45 @@ function readSessionRelationEntries(filePath: string): SessionEntry[] {
 }
 
 export async function attachSessionProjectInfo(sessions: SessionInfo[]): Promise<SessionInfo[]> {
+  // Sessions that carry the remote descriptor are authoritative. Sub-agent and
+  // forked sessions inherit the anchor-dir cwd without copying that entry, so
+  // resolve their remote identity from a sibling session or the anchor sidecar;
+  // otherwise the raw `<agentDir>/remote-workspaces/<hash>` path leaks into the
+  // project list as a workspace of its own.
+  const remoteByCwd = new Map<string, RemoteWorkspace>();
+  for (const session of sessions) {
+    if (session.remoteWorkspace && session.cwd) {
+      remoteByCwd.set(session.cwd, session.remoteWorkspace);
+    }
+  }
+  const remoteFor = (session: SessionInfo): RemoteWorkspace | undefined => {
+    if (session.remoteWorkspace) return session.remoteWorkspace;
+    if (!session.cwd || !isRemoteAnchorDir(session.cwd)) return undefined;
+    const known = remoteByCwd.get(session.cwd);
+    if (known) return known;
+    const sidecar = readRemoteWorkspaceSidecar(session.cwd);
+    if (sidecar) remoteByCwd.set(session.cwd, sidecar);
+    return sidecar ?? undefined;
+  };
+
   const uniqueCwds = [...new Set(sessions.map((s) => s.cwd).filter(Boolean))];
   const projectByCwd = new Map<string, ProjectInfo>();
   await Promise.all(uniqueCwds.map(async (cwd) => {
+    // Anchor dirs are not local projects; never resolve git metadata for them.
+    if (isRemoteAnchorDir(cwd)) return;
     projectByCwd.set(cwd, await resolveProject(cwd));
   }));
 
   return sessions.map((session) => {
     // Remote workspaces are not local paths: keep the remote identity instead of
     // resolving git/project metadata against the local anchor directory.
-    if (session.remoteWorkspace) {
+    const remote = remoteFor(session);
+    if (remote) {
       return {
         ...session,
-        projectRoot: session.remoteWorkspace.label,
-        projectKey: session.remoteWorkspace.workspaceKey,
+        remoteWorkspace: remote,
+        projectRoot: remote.label,
+        projectKey: remote.workspaceKey,
       };
     }
     const project = session.cwd ? projectByCwd.get(session.cwd) : undefined;

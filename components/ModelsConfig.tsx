@@ -9,6 +9,8 @@ import {
   setLastSettingsSelection,
 } from "@/lib/settings-navigation";
 import {
+  duplicateModelDraft,
+  findModelIdIssue,
   hasModelCostDraftValue,
   modelCostToDraft,
   parseCompleteModelCost,
@@ -189,8 +191,8 @@ const inputStyle = {
   boxSizing: "border-box" as const,
 };
 
-function TextInput({ value, onChange, placeholder, mono }: { value: string; onChange: (v: string) => void; placeholder?: string; mono?: boolean }) {
-  return <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder}
+function TextInput({ value, onChange, placeholder, mono, autoFocus }: { value: string; onChange: (v: string) => void; placeholder?: string; mono?: boolean; autoFocus?: boolean }) {
+  return <input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} autoFocus={autoFocus}
     style={{ ...inputStyle, fontFamily: mono ? "var(--font-mono)" : "inherit" }} />;
 }
 
@@ -821,13 +823,17 @@ function ModelDetail({
   provider,
   model,
   onChange,
+  onDuplicate,
   onDelete,
+  saving,
 }: {
   providerName: string;
   provider: ProviderEntry;
   model: ModelEntry;
   onChange: (m: ModelEntry) => void;
+  onDuplicate: () => void;
   onDelete: () => void;
+  saving: boolean;
 }) {
   const [testState, setTestState] = useState<ModelTestState>({ phase: "idle" });
   const { t } = useI18n();
@@ -1077,12 +1083,15 @@ function ModelDetail({
             )}
              {testState.phase === "testing" ? t("i18n.checking") : testState.phase === "success" ? t("common.ok") : t("i18n.test")}
           </ConfigButton>
+          <ConfigButton size="small" onClick={onDuplicate} disabled={saving || !model.id.trim()}>
+            {t("models.duplicateModel")}
+          </ConfigButton>
           <ConfigButton variant="danger" size="small" onClick={onDelete}>{t("i18n.remove")}</ConfigButton>
         </ConfigDetailActions>
       </ConfigDetailHeader>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-        <Field label="ID *"><TextInput value={model.id} onChange={(v) => set("id", v)} placeholder="model-id" mono /></Field>
+        <Field label="ID *"><TextInput value={model.id} onChange={(v) => set("id", v)} placeholder="model-id" mono autoFocus={!model.id} /></Field>
         <Field label="Name"><TextInput value={model.name ?? ""} onChange={(v) => set("name", v || undefined)} placeholder="Display name" /></Field>
       </div>
 
@@ -1968,19 +1977,21 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null }: {
     });
   }, []);
 
-  const addModel = useCallback((providerName: string) => {
+  const addModel = useCallback((providerName: string, sourceModel?: ModelEntry) => {
+    const provider = config.providers?.[providerName];
+    if (!provider || saving) return;
+    const index = provider.models?.length ?? 0;
+    const model = sourceModel ? duplicateModelDraft(sourceModel) : { id: "" };
     trackAddedModels(savedModelIdsRef.current, providerName, 1);
     setConfig((prev) => {
       const provider = prev.providers?.[providerName] ?? {};
-      const models = [...(provider.models ?? []), { id: "" }];
+      const models = [...(provider.models ?? []), model];
       return { ...prev, providers: { ...(prev.providers ?? {}), [providerName]: { ...provider, models } } };
     });
-    setConfig((prev) => {
-      const idx = (prev.providers?.[providerName]?.models?.length ?? 1) - 1;
-      setSelection({ type: "model", providerName, index: idx });
-      return prev;
-    });
-  }, []);
+    setSavedOk(false);
+    setSaveError(null);
+    setSelection({ type: "model", providerName, index });
+  }, [config.providers, saving]);
 
   const addDiscoveredModels = useCallback((providerName: string, discovered: DiscoveredModel[]) => {
     setConfig((prev) => {
@@ -2022,8 +2033,14 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null }: {
     setSelection({ type: "provider", name: providerName });
   }, []);
 
+  const modelIdIssue = findModelIdIssue(config);
+  const modelIdError = modelIdIssue?.type === "duplicate"
+    ? t("models.duplicateModelId", { provider: modelIdIssue.providerName, id: modelIdIssue.id })
+    : modelIdIssue?.type === "missing"
+      ? t("models.missingModelId", { provider: modelIdIssue.providerName })
+      : null;
   const handleSave = useCallback(async () => {
-    if (loadError) return;
+    if (loadError || modelIdError) return;
     setSaving(true);
     setSaveError(null);
     setSavedOk(false);
@@ -2053,7 +2070,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null }: {
     } finally {
       setSaving(false);
     }
-  }, [config, enabledModels, loadError]);
+  }, [config, enabledModels, loadError, modelIdError]);
 
   const providers = Object.entries(config.providers ?? {});
   // `12/40` next to a provider makes a narrowed selector visible at a glance.
@@ -2103,7 +2120,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null }: {
         provider={provider}
         model={model}
         onChange={(m) => updateModel(selection.providerName, selection.index, m)}
+        onDuplicate={() => addModel(selection.providerName, model)}
         onDelete={() => removeModel(selection.providerName, selection.index)}
+        saving={saving}
       />
     );
   })();
@@ -2230,16 +2249,16 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null }: {
         </ConfigSplitView>
 
         {/* Footer */}
-        <ConfigFooter status={(loadError || saveError) && (
-          <span style={{ color: "#f87171" }}>
-            {loadError ? t("models.configUnreadable", { error: loadError }) : saveError}
+        <ConfigFooter status={(loadError || modelIdError || saveError) && (
+          <span role="status" style={{ color: "#f87171" }}>
+            {loadError ? t("models.configUnreadable", { error: loadError }) : modelIdError ?? saveError}
           </span>
         )}>
           {!embedded && <ConfigButton onClick={onClose}>{t("i18n.cancel")}</ConfigButton>}
           <ConfigButton
             variant="primary"
             onClick={handleSave}
-            disabled={saving || savedOk || loadError !== null}
+            disabled={saving || savedOk || loadError !== null || modelIdError !== null}
             className={savedOk ? "is-success" : undefined}
           >
             {savedOk && (

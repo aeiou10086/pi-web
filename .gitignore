@@ -44,3 +44,9 @@ yarn-error.log*
 next-env.d.ts
 .factory
 e2e_*.mjs
+
+# 本实例的浏览器登录密码（勿提交）
+.piweb-password
+
+# 本地临时脚本/日志（测试会在其中建临时目录）
+/tmp/

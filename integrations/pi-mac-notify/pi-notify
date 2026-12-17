@@ -1,0 +1,16 @@
+#!/bin/sh
+# Standalone interactive Pi CLI launcher. Does not change the default pi setup.
+set -eu
+if [ "$#" != 0 ]; then echo 'Usage: pi-notify (interactive only)' >&2; exit 2; fi
+entry=$(command -v pi)
+ext="$HOME/.local/share/pi-mac-notify/terminal/pi-terminal-notify-0842-r2.ts"
+node -e '
+const fs = require("node:fs"), path = require("node:path");
+const sdk = path.dirname(path.dirname(fs.realpathSync(process.argv[1])));
+const pkg = JSON.parse(fs.readFileSync(path.join(sdk, "package.json")));
+if (pkg.name !== "@earendil-works/pi-coding-agent" || pkg.version !== "0.84.2" ||
+    require("node:crypto").createHash("sha256").update(fs.readFileSync(process.argv[2])).digest("hex") !==
+    "38cb0e1d60a3e9e167276dbf1029e9c16e17e0fd96b66409c8b79de8fb84e921") {
+  console.error("Pi version or notification extension changed. Review before running."); process.exit(1);
+}' "$entry" "$ext"
+exec "$entry" --no-extensions -e "$ext"

@@ -19,6 +19,7 @@ import { persistExplicitStartupPreferences } from "./startup-preferences";
 import { notifySessionComplete } from "./web-push";
 import { sendFeishuCompletionNotification } from "./feishu-outbound";
 import { hasActiveSessionLivenessProvider } from "./session-liveness";
+import { isBlockingExtensionUiRequest } from "./browser-notifications";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentSessionLike, ExtensionUiContextLike, ToolInfo } from "./pi-types";
 import type {
@@ -63,6 +64,18 @@ export interface AgentEvent {
 
 type EventListener = (event: AgentEvent) => void;
 type AgentRunCompleteListener = (sessionId: string) => void;
+
+/** Match the interrupted user turn, not merely the session ID. */
+export function getInterruptedTurnUserEntryId(branch: readonly SessionEntry[]): string | null {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "user") return entry.id;
+    if (message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "length")) return null;
+  }
+  return null;
+}
 
 type PendingUiResponse = {
   resolve: (response: ExtensionUiResponse) => void;
@@ -131,6 +144,18 @@ const IDLE_RESET_EVENT_TYPES = new Set([
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
+ * How long a single auto-retry streak may run before pi-web gives up on it.
+ *
+ * pi's retry policy (`settings.retry`) allows e.g. 100 attempts with delays that
+ * grow to `maxAgentDelayMs` (120s), so one dead upstream channel can keep a run
+ * "streaming" for hours without a single request in flight. Nothing surfaces to
+ * the user meanwhile, and any prompt they send silently joins the retry queue.
+ * The wrapper therefore aborts the streak once it exceeds this budget.
+ */
+const AUTO_RETRY_WATCHDOG_MS = 8 * 60 * 1000;
+const AUTO_RETRY_WATCHDOG_INTERVAL_MS = 30 * 1000;
+
+/**
  * Resolves the PI_WEB_IDLE_TIMEOUT_MS environment variable into a session idle
  * timeout in milliseconds. An unset/blank value returns the 10-minute default,
  * `0` disables idle shutdown, and positive values up to Node's timer limit
@@ -150,6 +175,29 @@ export function resolveSessionIdleTimeoutMs(
 }
 
 const SESSION_IDLE_TIMEOUT_MS = resolveSessionIdleTimeoutMs();
+
+/**
+ * Default lifetime for blocking extension UI dialogs (input/confirm/select/editor).
+ * Extensions such as pi-ssh-remote prompt for an SSH password without a timeout,
+ * so an unattended dialog would block the run forever. A positive value settles
+ * the dialog with its default (input → undefined, confirm → false) once the
+ * countdown expires; `0` disables the default timeout (dialogs wait indefinitely).
+ * PI_WEB_EXTENSION_UI_TIMEOUT_MS overrides it.
+ */
+const DEFAULT_EXTENSION_UI_TIMEOUT_MS = 60 * 1000;
+
+export function resolveExtensionUiTimeoutMs(
+  rawValue: string | undefined = process.env.PI_WEB_EXTENSION_UI_TIMEOUT_MS,
+): number {
+  if (rawValue !== undefined && rawValue.trim() !== "") {
+    const parsed = Number(rawValue);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2_147_483_647) return parsed;
+    console.warn(`[pi-web] invalid PI_WEB_EXTENSION_UI_TIMEOUT_MS "${rawValue}", falling back to 60 seconds`);
+  }
+  return DEFAULT_EXTENSION_UI_TIMEOUT_MS;
+}
+
+const EXTENSION_UI_TIMEOUT_MS = resolveExtensionUiTimeoutMs();
 
 const SESSION_REPLACEMENT_COMMAND_TYPES = new Set(["fork", "clone"]);
 const COMMANDS_ALLOWED_DURING_SESSION_REPLACEMENT = new Set([
@@ -236,6 +284,25 @@ export class AgentSessionWrapper {
   private extensionWidgetGenerations = new Map<string, number>();
   private extensionWidgetsResetting = false;
   private pendingPromptCount = 0;
+  /**
+   * Set while pi sleeps between auto-retry attempts. `isStreaming` stays true for
+   * the whole streak even though no provider request is in flight, so a prompt
+   * submitted meanwhile would silently join the retry queue and look hung.
+   */
+  private autoRetryState: { attempt: number; maxAttempts: number; startedAt: number } | null = null;
+  private autoRetryWatchdog: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Prompts submitted while the session is compacting. The SDK rejects a new
+   * prompt during compaction ("Cannot submit a prompt while compaction is in
+   * progress"), so — like pi's interactive mode — they wait here and are sent
+   * once compaction ends (completed, failed or aborted).
+   */
+  private compactionQueue: Array<{
+    message: string;
+    images?: Array<{ type: "image"; data: string; mimeType: string }>;
+    streamingBehavior?: "steer" | "followUp";
+  }> = [];
+  private compactionFlush: Promise<void> | null = null;
   private activeMutatingCommands = 0;
   private sessionReplacement: "fork" | "clone" | null = null;
   private agentRunNeedsCompletion = false;
@@ -253,6 +320,7 @@ export class AgentSessionWrapper {
   private shutdownPromise: Promise<void> | null = null;
   private sessionShutdownEmitted = false;
   private forceShutdownOnIdle = false;
+  private stopInProgress = 0;
   private _alive = true;
 
   constructor(
@@ -290,7 +358,8 @@ export class AgentSessionWrapper {
   }
 
   isRunning(): boolean {
-    return this._alive && (this.pendingPromptCount > 0 || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning);
+    return this._alive && (this.pendingPromptCount > 0 || this.inner.isStreaming || this.inner.isCompacting || this.inner.isBashRunning
+      || this.compactionQueue.length > 0 || this.compactionFlush !== null);
   }
 
   /**
@@ -312,6 +381,16 @@ export class AgentSessionWrapper {
     return this.chatOnly;
   }
 
+  switchResumeCandidate(): { id: string; userEntryId: string } | null {
+    if (!this._alive || this.suppressCompletionNotifications || !this.inner.isStreaming || this.pendingPromptCount === 0
+      || this.stopInProgress > 0 || this.forceShutdownOnIdle || this.shutdownPromise || this.autoRetryState
+      || this.inner.isBashRunning || this.inner.isCompacting || this.inner.pendingMessageCount
+      || this.compactionQueue.length || this.compactionFlush || !this.sessionFile || !existsSync(this.sessionFile)
+      || [...this.pendingUiRequests.values()].some((event) => isBlockingExtensionUiRequest(event as unknown as ExtensionUiRequest))) return null;
+    const userEntryId = getInterruptedTurnUserEntryId(this.inner.sessionManager.getBranch() as unknown as SessionEntry[]);
+    return userEntryId ? { id: this.sessionId, userEntryId } : null;
+  }
+
   hasSuppressedCompletionNotifications(): boolean {
     return this.suppressCompletionNotifications;
   }
@@ -322,6 +401,15 @@ export class AgentSessionWrapper {
       if (event.type === "agent_end") {
         invalidateSessionListCache();
       }
+      if (event.type === "auto_retry_start") {
+        const retry = event as unknown as { attempt?: unknown; maxAttempts?: unknown };
+        this.beginAutoRetry(
+          typeof retry.attempt === "number" ? retry.attempt : 0,
+          typeof retry.maxAttempts === "number" ? retry.maxAttempts : 0,
+        );
+      } else if (event.type === "auto_retry_end" || event.type === "agent_settled") {
+        this.endAutoRetry();
+      }
       const toolCallId = event.toolCallId;
       if (typeof toolCallId === "string") {
         if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
@@ -331,10 +419,60 @@ export class AgentSessionWrapper {
         }
       }
       if (IDLE_RESET_EVENT_TYPES.has(event.type)) this.resetIdleTimer();
-      this.emit(event);
+      // Keep compaction-queued prompts visible when the SDK reports its own queue.
+      if (event.type === "queue_update" && this.compactionQueue.length > 0) {
+        this.emit({ type: "queue_update", ...this.queuedMessagesView() });
+      } else {
+        this.emit(event);
+      }
+      if ((event.type === "compaction_end" || event.type === "auto_compaction_end") && this.compactionQueue.length > 0) {
+        void this.flushCompactionQueue(event.willRetry === true);
+      }
       if (event.type === "agent_settled") this.notifyAgentRunCompleteIfIdle();
     });
     this.resetIdleTimer();
+  }
+
+  /** Record that pi entered an auto-retry streak and arm the stall watchdog. */
+  private beginAutoRetry(attempt: number, maxAttempts: number): void {
+    this.autoRetryState = { attempt, maxAttempts, startedAt: Date.now() };
+    if (this.autoRetryWatchdog) return;
+    const watchdog = setInterval(() => {
+      const retry = this.autoRetryState;
+      if (!retry) {
+        this.clearAutoRetryWatchdog();
+        return;
+      }
+      const elapsedMs = Date.now() - retry.startedAt;
+      if (elapsedMs < AUTO_RETRY_WATCHDOG_MS) return;
+      console.error(
+        `[pi-web] auto-retry watchdog: aborting retry streak after ${Math.round(elapsedMs / 1000)}s `
+        + `(attempt ${retry.attempt}/${retry.maxAttempts}) for session ${this.sessionId}`,
+      );
+      this.endAutoRetry();
+      if (typeof this.inner.abort === "function") {
+        void Promise.resolve(this.inner.abort()).catch((error) => {
+          console.error(
+            "[pi-web] auto-retry watchdog abort failed:",
+            error instanceof Error ? error.message : error,
+          );
+        });
+      }
+    }, AUTO_RETRY_WATCHDOG_INTERVAL_MS);
+    (watchdog as unknown as { unref?: () => void }).unref?.();
+    this.autoRetryWatchdog = watchdog;
+  }
+
+  /** pi finished (or we gave up on) the retry streak. */
+  private endAutoRetry(): void {
+    this.autoRetryState = null;
+    this.clearAutoRetryWatchdog();
+  }
+
+  private clearAutoRetryWatchdog(): void {
+    if (!this.autoRetryWatchdog) return;
+    clearInterval(this.autoRetryWatchdog);
+    this.autoRetryWatchdog = null;
   }
 
   private notifyAgentRunCompleteIfIdle(): void {
@@ -525,6 +663,118 @@ export class AgentSessionWrapper {
     this.onDestroyCallback = cb;
   }
 
+  /**
+   * Read a queued-message accessor defensively: AgentSessionLike is also implemented
+   * by minimal test doubles and wrappers that predate these queue accessors.
+   */
+  private readQueuedMessages(read: unknown): string[] {
+    if (typeof read !== "function") return [];
+    try {
+      const value = (read as () => readonly string[]).call(this.inner);
+      return Array.isArray(value) ? [...value] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Re-issue queue entries that survived Stop so the user's queued text still runs.
+   * Steering messages become an ordinary prompt ("exercise the steer immediately");
+   * follow-up messages are re-queued first so they keep their "run once the agent
+   * would otherwise stop" ordering behind that prompt.
+   *
+   * Text only: the SDK's queue accessors expose message text, so image attachments
+   * that were queued as a steer are not replayed.
+   */
+  private async replayQueuedAfterAbort(
+    steering: readonly string[],
+    followUps: readonly string[],
+  ): Promise<void> {
+    if (!this._alive || (steering.length === 0 && followUps.length === 0)) return;
+    // The stopped session is active again, so it must not idle-shutdown immediately.
+    this.forceShutdownOnIdle = false;
+    try {
+      if (typeof this.inner.followUp === "function") {
+        for (const text of followUps) await this.inner.followUp(text);
+      }
+      if (steering.length > 0) {
+        await this.send({ type: "prompt", message: steering.join("\n\n") });
+      }
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      this.emit({
+        type: "prompt_error",
+        errorMessage: steering.length > 0
+          ? `${errorMessage}\n\n${steering.join("\n\n")}`
+          : errorMessage,
+      });
+    }
+  }
+
+  /** SDK queues plus prompts waiting for compaction (steer vs. follow-up). */
+  private queuedMessagesView(): { steering: string[]; followUp: string[] } {
+    const steering = this.readQueuedMessages(this.inner.getSteeringMessages);
+    const followUp = this.readQueuedMessages(this.inner.getFollowUpMessages);
+    for (const item of this.compactionQueue) {
+      (item.streamingBehavior === "steer" ? steering : followUp).push(item.message);
+    }
+    return { steering, followUp };
+  }
+
+  private isExtensionCommand(text: string): boolean {
+    if (!text.startsWith("/")) return false;
+    const name = text.slice(1).split(/\s/, 1)[0];
+    try {
+      return this.inner.extensionRunner.getRegisteredCommands().some((command) => command.invocationName === name);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Send prompts that waited for compaction. Mirrors pi's interactive mode:
+   * when the run will retry (or is still streaming) they join its queue;
+   * otherwise the first starts a new turn and the rest queue behind it.
+   * A failure puts the unsent prompts back and reports the error.
+   */
+  private flushCompactionQueue(willRetry: boolean): Promise<void> {
+    if (this.compactionFlush) return this.compactionFlush;
+    this.compactionFlush = (async () => {
+      // auto_compaction_end can be emitted just before the SDK clears its state.
+      for (let i = 0; i < 100 && this._alive && this.inner.isCompacting; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      if (!this._alive || this.inner.isCompacting || this.compactionQueue.length === 0) return;
+      const items = this.compactionQueue.splice(0);
+      let sent = 0;
+      try {
+        for (const item of items) {
+          const joinRun = willRetry || this.inner.isStreaming || sent > 0;
+          if (joinRun) {
+            if (item.streamingBehavior === "steer") await this.inner.steer(item.message, item.images);
+            else await this.inner.followUp(item.message, item.images);
+          } else {
+            await this.send({
+              type: "prompt",
+              message: item.message,
+              ...(item.images?.length ? { images: item.images } : {}),
+            });
+          }
+          sent += 1;
+        }
+      } catch (error) {
+        this.compactionQueue.unshift(...items.slice(sent));
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        this.emit({ type: "prompt_error", errorMessage: `Failed to send queued message: ${errorMessage}` });
+      } finally {
+        this.emit({ type: "queue_update", ...this.queuedMessagesView() });
+      }
+    })().finally(() => {
+      this.compactionFlush = null;
+    });
+    return this.compactionFlush;
+  }
+
   private async withSessionReplacement<T>(
     replacement: "fork" | "clone",
     operation: () => Promise<T>,
@@ -539,10 +789,7 @@ export class AgentSessionWrapper {
   }
 
   private isSessionRunningForReplacement(): boolean {
-    return this.inner.isBashRunning
-      || this.inner.isStreaming
-      || this.inner.isCompacting
-      || this.pendingPromptCount > 0;
+    return this.isRunning();
   }
 
   private async shutdownAfterSessionReplacement(replacement: "fork" | "clone"): Promise<void> {
@@ -589,6 +836,16 @@ export class AgentSessionWrapper {
         // this submission starts a run or joins its streaming queue.
         const releaseAdmission = await this.acquirePromptAdmission();
         try {
+          if (typeof command.resumeAfterSwitchFrom === "string") {
+            // Check inside normal prompt admission, so a manual prompt, a retry,
+            // or a completed/changed turn can't be preempted by this continuation.
+            if (this.isRunning() || this.activeMutatingCommands !== 1 || this.stopInProgress > 0
+              || this.shutdownPromise || this.pendingUiRequests.size > 0 || this.inner.pendingMessageCount
+              || this.suppressCompletionNotifications
+              || getInterruptedTurnUserEntryId(this.inner.sessionManager.getBranch() as unknown as SessionEntry[]) !== command.resumeAfterSwitchFrom) {
+              return { resumed: false, reason: "session-changed-or-busy" };
+            }
+          }
           if (this.inner.isBashRunning) {
             throw new Error("Cannot send a prompt while a shell command is running");
           }
@@ -597,6 +854,36 @@ export class AgentSessionWrapper {
           }
           const promptImages = command.images as Array<{ type: "image"; data: string; mimeType: string }> | undefined;
           const streamingBehavior = command.streamingBehavior as "steer" | "followUp" | undefined;
+          // While pi sleeps between auto-retry attempts `isStreaming` stays true but no
+          // request is in flight, so the SDK would fold this prompt into the retry queue
+          // and it would not run until the streak ends (up to maxRetries × maxAgentDelay).
+          // Let a fresh prompt preempt the streak instead of hanging behind it.
+          if (this.autoRetryState && !streamingBehavior) {
+            const retry = this.autoRetryState;
+            this.endAutoRetry();
+            console.error(
+              `[pi-web] prompt preempts auto-retry (attempt ${retry.attempt}/${retry.maxAttempts}) `
+              + `for session ${this.sessionId}`,
+            );
+            await this.withFinalIdleReset(() => this.inner.abort());
+          }
+          const promptText = command.message as string;
+          // While compacting, the SDK rejects new prompts. Queue them instead
+          // (extension commands still run immediately, as in pi). A streaming
+          // run with an explicit behavior can take the message into its own queue.
+          if (
+            this.inner.isCompacting
+            && !(this.inner.isStreaming && streamingBehavior)
+            && !this.isExtensionCommand(promptText)
+          ) {
+            this.compactionQueue.push({
+              message: promptText,
+              ...(promptImages?.length ? { images: promptImages } : {}),
+              ...(streamingBehavior ? { streamingBehavior } : {}),
+            });
+            this.emit({ type: "queue_update", ...this.queuedMessagesView() });
+            return { queued: "compaction" };
+          }
           let preflightAccepted = false;
           let preflightSettled = false;
           let promptSettled = false;
@@ -675,17 +962,46 @@ export class AgentSessionWrapper {
         }
       }
 
-      case "abort":
+      case "abort": {
+        const stopStarted = performance.now();
+        const activeTools = this.activeToolEvents.size;
+        this.stopInProgress += 1;
         this.forceShutdownOnIdle = true;
         // Stop must unwind extension commands that have not started the agent yet.
         this.extensionUiAbortController.abort(new DOMException("Extension UI cancelled by Stop", "AbortError"));
+        // Stop stops only the run that is in flight. Messages still waiting in the
+        // steering/follow-up queues must not be drained into the dying run: the SDK
+        // records their text and then settles the turn with an empty assistant
+        // message, so the user's steer would be swallowed. Quiesce the queues first,
+        // then replay them as the next turn once the abort has settled.
+        const queuedSteering = this.readQueuedMessages(this.inner.getSteeringMessages);
+        const queuedFollowUps = this.readQueuedMessages(this.inner.getFollowUpMessages);
+        let sdkFinished = stopStarted;
         try {
-          await this.withFinalIdleReset(() => this.inner.abort());
-          return null;
+          try {
+            if (
+              (queuedSteering.length > 0 || queuedFollowUps.length > 0)
+              && typeof this.inner.clearQueue === "function"
+            ) {
+              this.inner.clearQueue();
+            }
+            await this.withFinalIdleReset(() => this.inner.abort());
+          } finally {
+            sdkFinished = performance.now();
+            if (!this.isRunning()) this.forceShutdownOnIdle = false;
+          }
+          await this.replayQueuedAfterAbort(queuedSteering, queuedFollowUps);
+          // This abort is still counted as a mutation until send's finally runs.
+          return { historyActionsIdle: !this.isSessionRunningForReplacement() && this.activeMutatingCommands === 1 };
         } finally {
-          if (!this.isRunning()) this.forceShutdownOnIdle = false;
+          this.stopInProgress -= 1;
+          const finished = performance.now();
+          if (finished - stopStarted >= 1_000) {
+            // Log phase timings, not tool arguments, prompt text, or command output.
+            console.info(`[pi-web] slow Stop: session=${this.sessionId} sdk=${Math.round(sdkFinished - stopStarted)}ms replay=${Math.round(finished - sdkFinished)}ms activeTools=${activeTools} queued=${queuedSteering.length + queuedFollowUps.length}`);
+          }
         }
-
+      }
       case "get_state": {
         const model = this.inner.model;
         const contextUsage = this.inner.getContextUsage();
@@ -694,17 +1010,22 @@ export class AgentSessionWrapper {
           sessionFile: this.inner.sessionFile ?? "",
           isStreaming: this.inner.isStreaming,
           isPromptRunning: this.pendingPromptCount > 0,
+          historyActionsBusy: this.isSessionRunningForReplacement() || this.activeMutatingCommands > 0,
           isBashRunning: this.inner.isBashRunning,
           isCompacting: this.inner.isCompacting,
           autoCompactionEnabled: this.inner.autoCompactionEnabled,
           autoRetryEnabled: this.inner.autoRetryEnabled,
+          autoRetry: this.autoRetryState
+            ? {
+              attempt: this.autoRetryState.attempt,
+              maxAttempts: this.autoRetryState.maxAttempts,
+              elapsedMs: Date.now() - this.autoRetryState.startedAt,
+            }
+            : null,
           model: model ? { id: model.id, provider: model.provider } : undefined,
           messageCount: 0,
-          pendingMessageCount: this.inner.pendingMessageCount,
-          queuedMessages: {
-            steering: [...this.inner.getSteeringMessages()],
-            followUp: [...this.inner.getFollowUpMessages()],
-          },
+          pendingMessageCount: this.inner.pendingMessageCount + this.compactionQueue.length,
+          queuedMessages: this.queuedMessagesView(),
           contextUsage: contextUsage
             ? { percent: contextUsage.percent, contextWindow: contextUsage.contextWindow, tokens: contextUsage.tokens }
             : null,
@@ -835,6 +1156,9 @@ export class AgentSessionWrapper {
         if (this.inner.isBashRunning) {
           throw new Error("Cannot navigate while a shell command is running");
         }
+        if (this.isSessionRunningForReplacement() || this.activeMutatingCommands > 1) {
+          throw new Error("Cannot navigate while the session is running");
+        }
         const result = await this.inner.navigateTree(command.targetId as string, {});
         return { cancelled: result.cancelled };
       }
@@ -889,7 +1213,13 @@ export class AgentSessionWrapper {
       case "clear_queue": {
         // Full clear only: pi has no single-item dequeue, and clear+requeue
         // races against the agent loop pulling messages mid-flight.
-        return this.inner.clearQueue();
+        const cleared = this.inner.clearQueue();
+        const waiting = this.compactionQueue.splice(0);
+        for (const item of waiting) {
+          (item.streamingBehavior === "steer" ? cleared.steering : cleared.followUp).push(item.message);
+        }
+        if (waiting.length > 0) this.emit({ type: "queue_update", ...this.queuedMessagesView() });
+        return cleared;
       }
 
       case "steer": {
@@ -1037,6 +1367,7 @@ export class AgentSessionWrapper {
     // EventSource errors and reconnects instead of staying OPEN on a dead wrapper.
     this.emit({ type: "session_shutdown" });
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.clearAutoRetryWatchdog();
     if (this.inner.isBashRunning) this.inner.abortBash();
     this.unsubscribe?.();
     for (const pending of this.pendingUiResponses.values()) pending.cancel();
@@ -1509,33 +1840,37 @@ export class AgentSessionWrapper {
   }
 
   private createExtensionUiContext(): ExtensionUiContextLike {
+    // A dialog must not block a run forever: when the extension does not ask for
+    // a timeout (or asks for a non-positive one), fall back to the 60s default.
+    const uiTimeout = (requested?: number) =>
+      (requested !== undefined && requested > 0) ? requested : EXTENSION_UI_TIMEOUT_MS;
     return {
       select: (title, options, opts) => this.requestExtensionUi(
-        { method: "select", title, options, ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "select", title, options },
         undefined,
         (response) => "value" in response ? response.value : undefined,
-        opts?.timeout,
+        uiTimeout(opts?.timeout),
         opts?.signal,
       ),
       confirm: (title, message, opts) => this.requestExtensionUi(
-        { method: "confirm", title, message, ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "confirm", title, message },
         false,
         (response) => "confirmed" in response ? response.confirmed : false,
-        opts?.timeout,
+        uiTimeout(opts?.timeout),
         opts?.signal,
       ),
       input: (title, placeholder, opts) => this.requestExtensionUi(
-        { method: "input", title, ...(placeholder !== undefined ? { placeholder } : {}), ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "input", title, ...(placeholder !== undefined ? { placeholder } : {}) },
         undefined,
         (response) => "value" in response ? response.value : undefined,
-        opts?.timeout,
+        uiTimeout(opts?.timeout),
         opts?.signal,
       ),
       editor: (title, prefill, opts) => this.requestExtensionUi(
-        { method: "editor", title, ...(prefill !== undefined ? { prefill } : {}), ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "editor", title, ...(prefill !== undefined ? { prefill } : {}) },
         undefined,
         (response) => "value" in response ? response.value : undefined,
-        opts?.timeout,
+        uiTimeout(opts?.timeout),
         opts?.signal,
       ),
       notify: (message, type) => {
@@ -1971,6 +2306,13 @@ export function getRunningRpcSessionIds(): string[] {
     if (session.isRunning()) ids.add(session.sessionId || sessionId);
   }
   return [...ids];
+}
+
+export function getSwitchResumeCandidates(): { id: string; userEntryId: string }[] {
+  return [...getRegistry().values()].flatMap((session) => {
+    const candidate = session.switchResumeCandidate();
+    return candidate ? [candidate] : [];
+  });
 }
 
 export function getCompletionNotificationSuppressedRpcSessionIds(): string[] {

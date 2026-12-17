@@ -89,6 +89,7 @@ type AgentStateResponse = {
   thinkingLevel?: string;
   isStreaming?: boolean;
   isPromptRunning?: boolean;
+  historyActionsBusy?: boolean;
   isBashRunning?: boolean;
   isCompacting?: boolean;
   autoCompactionEnabled?: boolean;
@@ -317,6 +318,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [hasEarlierMessages, setHasEarlierMessages] = useState(false);
   const [streamState, dispatch] = useReducer(streamReducer, INITIAL_STREAMING_STATE);
   const [agentRunning, setAgentRunning] = useState(false);
+  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
+  const stopRequestRef = useRef<{ sid: string } | null>(null);
   const [bashRunning, setBashRunning] = useState(false);
   const [pendingBash, setPendingBash] = useState<{ command: string; excludeFromContext: boolean } | null>(null);
   const [modelNames, setModelNames] = useState<Record<string, string>>({});
@@ -341,6 +344,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [pendingModel, setPendingModel] = useState<{ provider: string; modelId: string } | null>(null);
   const [modelSwitching, setModelSwitching] = useState(false);
   const [isCompacting, setIsCompacting] = useState(false);
+  const isCompactingRef = useRef(false);
+  useEffect(() => { isCompactingRef.current = isCompacting; }, [isCompacting]);
   const [autoCompactionEnabled, setAutoCompactionEnabled] = useState(true);
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactResult, setCompactResult] = useState<CompactResultInfo | null>(null);
@@ -389,6 +394,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const thinkingLevelPinsRef = useRef<Record<string, string>>({});
   const defaultThinkingLevelRef = useRef<ConcreteThinkingLevel | null>(null);
   const promptRunIdRef = useRef(0);
+  const agentStartVersionRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
   const modelSwitchPendingRef = useRef(false);
   const draftKeyAliasesRef = useRef(new Map<string, string>());
@@ -1116,13 +1122,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [cancelEventStreamGrace, closeEvents, syncLiveModel]);
 
   const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId = promptRunIdRef.current) => {
-    // Bail out before loadSession too: a stale finish for a previous run
-    // must not overwrite the messages of the run currently streaming.
-    if (promptRunIdRef.current !== runId) return;
+    const started = agentStartVersionRef.current;
+    const stillCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
+      && promptRunIdRef.current === runId && agentStartVersionRef.current === started;
+    // A queued continuation can start a new run while history reloads.
+    if (!stillCurrent()) return;
     try {
       if (sid) await loadSession(sid);
     } finally {
-      if (promptRunIdRef.current !== runId) return;
+      if (!stillCurrent()) return;
       const promptWasPending = rpcPromptPendingRef.current;
       const agentWasActive = sdkAgentActiveRef.current;
       rpcPromptPendingRef.current = false;
@@ -1196,17 +1204,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // agent_end never arrives and the UI stays in streaming state forever.
   // If the server reports idle while we still think it's running, finish
   // through the same settlement path used by non-streaming prompts.
-  const reconcileAgentState = useCallback(async (sid: string) => {
-    if (!agentRunningRef.current || sessionIdRef.current !== sid) return;
+  const reconcileAgentState = useCallback(async (sid: string, afterStop = false): Promise<boolean> => {
+    if (sessionIdRef.current !== sid || (!afterStop && (!agentRunningRef.current || stopRequestRef.current?.sid === sid))) return false;
     const runId = promptRunIdRef.current;
+    const started = agentStartVersionRef.current;
     try {
       const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`);
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
-      // A slow response can straddle a run boundary (previous run finished
-      // and the user already started the next one while this request was in
-      // flight) — everything in it is stale, drop it.
-      if (sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
+      // Replays can start a new SDK run without a new browser prompt. Don't
+      // apply a status response sampled before that run started.
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId
+        || agentStartVersionRef.current !== started || (!afterStop && stopRequestRef.current?.sid === sid)) return false;
       const state = data.state;
       syncLiveModel(state);
       // Mirror compaction state unconditionally: a missed compaction_end
@@ -1220,9 +1229,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (busy) {
         sdkAgentActiveRef.current = Boolean(state.isStreaming);
         rpcPromptPendingRef.current = Boolean(state.isPromptRunning);
-        return;
+        if (afterStop && !agentRunningRef.current && (state.isStreaming || state.isPromptRunning)) {
+          // The old run's terminal event may have arrived before Stop replayed
+          // a queued steer. Restore busy state if we missed that start event.
+          agentRunningRef.current = true;
+          setAgentRunning(true);
+          setAgentPhase(state.isStreaming ? { kind: "waiting_model" } : { kind: "running_command" });
+        }
+        return false;
       }
-      if (!agentRunningRef.current) return;
+      if (afterStop && data.running && (!state || state.historyActionsBusy || state.isBashRunning)) return false;
+      if (!agentRunningRef.current) return true;
       if (state) {
         if (state.contextUsage !== undefined) setContextUsage(state.contextUsage ?? null);
         if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt ?? null);
@@ -1230,8 +1247,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (state.extensionWidgets !== undefined) setExtensionWidgets(state.extensionWidgets ?? []);
       }
       await finishPromptWithoutStream(sid, runId);
+      return true;
     } catch {
       // Network still down — the next poll / visibility / online tick retries.
+      return false;
     }
   }, [finishPromptWithoutStream, syncLiveModel]);
 
@@ -1277,6 +1296,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "agent_start":
+        agentStartVersionRef.current += 1;
         cancelEventStreamGrace();
         sdkAgentActiveRef.current = true;
         agentRunningRef.current = true;
@@ -1545,6 +1565,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return;
     }
 
+    // While compacting, the server queues the prompt and sends it when compaction
+    // ends (as pi's interactive mode does). Show it in the queue, not as a new turn.
+    const compactingSid = sessionIdRef.current;
+    if (isCompactingRef.current && compactingSid) {
+      const queuedImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+      try {
+        // The queued turn starts after compaction; keep its events flowing.
+        cancelEventStreamGrace();
+        await ensureEventsConnected(compactingSid);
+        await sendAgentCommand(compactingSid, {
+          type: "prompt",
+          message,
+          ...(queuedImages?.length ? { images: queuedImages } : {}),
+        });
+      } catch (e) {
+        if (isPromptRejectedError(e)) restoreSubmission(message, images, composerDraftKey);
+        addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+      }
+      return;
+    }
+
     const promptRunId = promptRunIdRef.current + 1;
     cancelEventStreamGrace();
     rpcPromptPendingRef.current = true;
@@ -1673,24 +1714,39 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleAbort = useCallback(async () => {
     const sid = sessionIdRef.current;
-    if (!sid) return;
-    if (bashRunningRef.current) {
-      try {
-        await sendAgentCommand(sid, { type: "abort_bash" });
-      } catch (e) {
-        console.error("Failed to abort bash:", e);
-      }
-      return;
-    }
+    if (!sid || stopRequestRef.current?.sid === sid) return;
+    const request = { sid };
+    const runId = promptRunIdRef.current;
+    const abortingBash = bashRunningRef.current;
+    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
+      && stopRequestRef.current === request && promptRunIdRef.current === runId;
+    stopRequestRef.current = request;
+    setStoppingSessionId(sid);
     try {
-      await sendAgentCommand(sid, { type: "abort" });
+      const stopped = await sendAgentCommand<{ historyActionsIdle?: boolean }>(sid, { type: abortingBash ? "abort_bash" : "abort" });
+      if (!abortingBash) {
+        // If SSE settled the UI and Stop confirms the server is idle, no second
+        // HTTP request (or transcript projection) is needed to unlock actions.
+        if (stopped?.historyActionsIdle && !agentRunningRef.current) return;
+        // Recover a missing terminal event without waiting for the regular
+        // 15-second poll. Allow a short window for wrapper bookkeeping too.
+        for (const delayMs of [0, 150, 350]) {
+          if (delayMs) await delay(delayMs);
+          if (!isCurrent() || await reconcileAgentState(sid, true)) break;
+        }
+      }
     } catch (e) {
-      console.error("Failed to abort:", e);
+      if (isCurrent()) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      if (stopRequestRef.current === request) {
+        stopRequestRef.current = null;
+        if (sessionHookMountedRef.current) setStoppingSessionId(null);
+      }
     }
-  }, []);
+  }, [addNotice, reconcileAgentState]);
 
   const handleFork = useCallback(async (entryId: string) => {
-    if (bashRunningRef.current) return;
+    if (bashRunningRef.current || stopRequestRef.current?.sid === sessionIdRef.current) return;
     const sid = sessionIdRef.current;
     if (!sid) return;
     setForkingEntryId(entryId);
@@ -1711,7 +1767,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [onSessionForked]);
 
   const handleNavigate = useCallback(async (entryId: string): Promise<boolean> => {
-    if (bashRunningRef.current) return false;
+    if (bashRunningRef.current || stopRequestRef.current?.sid === sessionIdRef.current) return false;
     const sid = sessionIdRef.current;
     if (!sid) return false;
     try {
@@ -2461,6 +2517,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     scrollToBottom, scrollUserMsgToTop, scrollToMessage,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
+    stopping: stoppingSessionId !== null && stoppingSessionId === sessionIdRef.current,
     // Subscriptions
     handleAgentEventRef,
   };

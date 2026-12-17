@@ -61,7 +61,7 @@ function normalizeLocalPath(filePath: string): string {
   return leadingSlash ? `/${joined}` : joined;
 }
 
-function isPathInside(candidate: string, root: string): boolean {
+export function isPathInside(candidate: string, root: string): boolean {
   const normalizedCandidate = normalizeLocalPath(candidate).replace(/\/+$/, "");
   const normalizedRoot = normalizeLocalPath(root).replace(/\/+$/, "");
   const useCaseInsensitive = /^[a-zA-Z]:\//.test(normalizedCandidate) || /^[a-zA-Z]:\//.test(normalizedRoot);
@@ -92,10 +92,33 @@ function fileUrlToPath(href: string): string | null {
   }
 }
 
+/**
+ * Extract the pathname of an http(s) URL that points at this Pi Web instance.
+ * The model sometimes links files as `http://127.0.0.1:30142/<path>`; the
+ * pathname is then a filesystem path reference, not an external resource.
+ */
+function sameOriginUrlPath(href: string, selfOrigin: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.origin.toLowerCase() !== selfOrigin.toLowerCase()) return null;
+  const pathname = safeDecode(url.pathname);
+  if (!pathname || pathname === "/") return null;
+  const normalized = pathname.startsWith("/") ? pathname : `/${pathname}`;
+  const lower = normalized.toLowerCase();
+  if (lower.startsWith("/api/") || lower.startsWith("/_next/")) return null;
+  return normalized;
+}
+
 export function resolveLocalFileHref(
   href: string | undefined,
   baseDir?: string,
   relativeRoot = baseDir,
+  selfOrigin?: string,
 ): string | null {
   if (!href) return null;
 
@@ -111,6 +134,14 @@ export function resolveLocalFileHref(
 
   if (lowerHref.startsWith("/api/") || lowerHref.startsWith("/_next/")) return null;
   if (!isBackslashUncPath && normalizedHref.startsWith("//")) return null;
+
+  if (selfOrigin) {
+    const selfPath = sameOriginUrlPath(cleanHref, selfOrigin);
+    if (selfPath !== null) {
+      return stripLineSuffix(normalizeLocalPath(selfPath));
+    }
+  }
+
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(normalizedHref) && !lowerHref.startsWith("file:") && !/^[a-zA-Z]:\//.test(normalizedHref)) {
     return null;
   }
@@ -183,4 +214,18 @@ export function resolveLocalFilePath(filePath: string | undefined, baseDir?: str
   }
 
   return normalizeLocalPath(candidate);
+}
+
+/**
+ * Alternate reading for a linked file that resolved to an absolute path outside
+ * the project: the model may have prefixed a cwd-relative path with the app
+ * origin (e.g. `http://127.0.0.1:30142/tmp/report.md` meaning `<cwd>/tmp/report.md`).
+ * Returns `<cwd>/<path>` when that reading stays inside the project, else null.
+ */
+export function resolveCwdRelativeLinkedFile(path: string, cwd: string): string | null {
+  if (!path.startsWith("/")) return null;
+  const base = normalizeFilePathSlashes(cwd).replace(/\/+$/, "");
+  const candidate = stripLineSuffix(normalizeLocalPath(`${base}/${path}`));
+  if (candidate === path || !isPathInside(candidate, cwd)) return null;
+  return candidate;
 }

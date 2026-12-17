@@ -76,6 +76,25 @@ export interface ModelsConfigDraft {
   providers?: Record<string, { models?: { id: string }[] }>;
 }
 
+export function duplicateModelDraft<T extends { id: string }>(model: T): T {
+  // A model ID is sent upstream. Require a real ID rather than inventing one.
+  return { ...structuredClone(model), id: "" };
+}
+
+/** Model identity is scoped to a provider, regardless of API overrides. */
+export function findModelIdIssue(config: ModelsConfigDraft) {
+  for (const [providerName, provider] of Object.entries(config.providers ?? {})) {
+    const seen = new Set<string>();
+    for (const model of provider.models ?? []) {
+      const id = model.id?.trim();
+      if (!id) return { type: "missing" as const, providerName };
+      if (seen.has(id)) return { type: "duplicate" as const, providerName, id };
+      seen.add(id);
+    }
+  }
+  return null;
+}
+
 /** Snapshot of the model ids models.json holds, by provider and slot. */
 export function savedModelIds(config: ModelsConfigDraft): Map<string, (string | null)[]> {
   return new Map(Object.entries(config.providers ?? {}).map(([name, provider]) => [

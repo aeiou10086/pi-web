@@ -26,6 +26,7 @@ import { useAudio } from "@/hooks/useAudio";
 import { copyText } from "@/lib/clipboard";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { getFileName } from "@/lib/file-paths";
+import { resolveLinkedFilePath } from "@/lib/linked-file-open";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
 import {
   claimExtensionAttentionNotification,
@@ -1107,9 +1108,11 @@ export function AppShell() {
     if (isMobile) setSidebarOpen(false);
   }, [isMobile]);
 
-  const handleOpenLinkedFile = useCallback((filePath: string, page?: number) => {
-    handleOpenFile(filePath, getFileName(filePath), { sourceSessionId: selectedSession?.id ?? null, page });
-  }, [handleOpenFile, selectedSession?.id]);
+  const handleOpenLinkedFile = useCallback(async (filePath: string, page?: number) => {
+    const cwd = selectedSession?.cwd ?? activeCwd ?? undefined;
+    const resolved = await resolveLinkedFilePath(filePath, cwd);
+    handleOpenFile(resolved, getFileName(resolved), { sourceSessionId: selectedSession?.id ?? null, page });
+  }, [handleOpenFile, selectedSession, activeCwd]);
 
   const handleOpenTerminal = useCallback((cwd: string) => {
     const existing = terminalTabs.find((tab) => tab.cwd === cwd);

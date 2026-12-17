@@ -88,11 +88,22 @@ export function clearLastOpen(
   }
 }
 
-/** Workspace identity for a session: resolved project root when known, else cwd. */
+/**
+ * Workspace identity for a session: resolved project key when known, else the
+ * remote workspace identity, else the project root, else cwd.
+ *
+ * The remote identity has to sit before projectRoot/cwd: a remote session's cwd
+ * is the local anchor dir (`<agentDir>/remote-workspaces/<hash>`), which is an
+ * implementation detail and must never become a workspace identity of its own.
+ */
 export function workspaceKeyOf(session: {
   cwd: string;
   projectRoot?: string | null;
   projectKey?: string | null;
+  remoteWorkspace?: { workspaceKey: string } | null;
 }): string {
-  return session.projectKey ?? session.projectRoot ?? session.cwd;
+  return session.projectKey
+    ?? session.remoteWorkspace?.workspaceKey
+    ?? session.projectRoot
+    ?? session.cwd;
 }

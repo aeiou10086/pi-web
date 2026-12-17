@@ -1,5 +1,9 @@
 # Pi Web - Development Notes
 
+## Local blue/green releases
+
+When `piweb-ctl` is configured with GitHub sync, use `piweb-ctl which`, change only staging, review and commit **before** `staging build`, then run `staging test` and smoke checks. Use `switch --detach` only after validation. On auto-resume check `piweb-ctl github status`; do not switch again or push the worktree branch. See [ops/github-sync.md](ops/github-sync.md). Maintain the macOS notification plugins in `integrations/pi-mac-notify/`, not only in an installation directory.
+
 ## Quick Start
 
 ```bash

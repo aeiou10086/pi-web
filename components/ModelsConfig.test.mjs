@@ -6,6 +6,8 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const {
   collectModelRenames,
+  duplicateModelDraft,
+  findModelIdIssue,
   hasModelCostDraftValue,
   modelCostToDraft,
   parseCompleteModelCost,
@@ -191,6 +193,58 @@ test("thinking level overrides keep explicit default, disabled, and custom contr
 });
 
 const draft = (models) => ({ providers: { stepfun: { models: models.map((id) => ({ id })) } } });
+
+test("model details offer a copy action that selects a new unsaved model", () => {
+  assert.match(source, /onClick=\{onDuplicate\}[\s\S]*?t\("models.duplicateModel"\)/);
+  assert.match(source, /onDuplicate=\{\(\) => addModel\(selection.providerName, model\)\}/);
+  assert.match(source, /const model = sourceModel \? duplicateModelDraft\(sourceModel\)/);
+  assert.match(source, /setSelection\(\{ type: "model", providerName, index \}\)/);
+  assert.match(source, /if \(loadError \|\| modelIdError\) return;/);
+});
+
+test("copying a model preserves all settings without sharing nested objects", () => {
+  const original = {
+    id: "original",
+    name: "Some model",
+    api: "openai-responses",
+    reasoning: false,
+    input: ["text", "image"],
+    contextWindow: 1_000_000,
+    maxTokens: 65_536,
+    headers: { "X-Model-Header": "$MODEL_HEADER" },
+    compat: { custom: { flags: [false] } },
+    thinkingLevelMap: { off: null, medium: "balanced" },
+    cost: { input: 0, tiers: [{ inputTokensAbove: 272_000, input: 1.2 }] },
+    inputLimits: { images: { resize: { maxWidth: 2000 } } },
+  };
+  const snapshot = structuredClone(original);
+  const copy = duplicateModelDraft(original);
+  assert.deepEqual(copy, { ...snapshot, id: "" });
+
+  copy.id = "another-model";
+  copy.input.push("pdf");
+  copy.headers["X-Model-Header"] = "changed";
+  copy.compat.custom.flags[0] = true;
+  copy.thinkingLevelMap.off = "none";
+  copy.cost.tiers[0].input = 2;
+  copy.inputLimits.images.resize.maxWidth = 800;
+  assert.deepEqual(original, snapshot);
+});
+
+test("a copied model requires an unused ID in its provider and is not a rename", () => {
+  const original = draft(["source-model"]);
+  const slots = savedModelIds(original);
+  trackAddedModels(slots, "stepfun", 1);
+  assert.deepEqual(findModelIdIssue(draft(["source-model", " "])), { type: "missing", providerName: "stepfun" });
+  assert.deepEqual(findModelIdIssue(draft(["source-model", " source-model "])), {
+    type: "duplicate", providerName: "stepfun", id: "source-model",
+  });
+
+  const completed = draft(["source-model", "new-model"]);
+  completed.providers.other = { models: [{ id: "new-model" }] };
+  assert.equal(findModelIdIssue(completed), null);
+  assert.deepEqual(collectModelRenames(completed, slots, new Map()), []);
+});
 
 test("a model renamed in place is reported with its saved reference", () => {
   const slots = savedModelIds(draft(["aaa", "ddd"]));

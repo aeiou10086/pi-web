@@ -8,6 +8,8 @@ Local browser UI for the [pi coding agent](https://github.com/earendil-works/pi)
 
 ![Pi Web displaying a pi session with structured Markdown, tool calls, and project navigation](https://raw.githubusercontent.com/agegr/pi-web/main/docs/screenshot2.png)
 
+This fork: [macOS session notifications](integrations/pi-mac-notify/README.md) · [Blue/green GitHub sync](ops/github-sync.md)
+
 ## Features
 
 - **Session workspace**: browse, resume, rename, export, and delete conversations grouped by project, with running state, context usage, cost, and compaction details.

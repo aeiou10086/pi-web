@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { resolveSessionPath } from "@/lib/session-reader";
 import { startRpcSession, getRpcSession, setRpcSessionTools } from "@/lib/rpc-manager";
+import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
+import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
+import { errorMessage, httpErrorStatus, refusal } from "@/lib/errors";
 
 // POST /api/agent/[id] - Send a command to an existing session
 export async function POST(
@@ -12,14 +15,16 @@ export async function POST(
   let promptAccepted = false;
 
   try {
-    const body = await req.json() as { type: string; [key: string]: unknown };
+    const body = await req.json().catch(() => {
+      throw refusal("Request body must be JSON", 400);
+    }) as { type: string; [key: string]: unknown };
     commandType = typeof body.type === "string" ? body.type : undefined;
     const requestedToolNames = body.toolNames;
     if (
       requestedToolNames !== undefined
       && (!Array.isArray(requestedToolNames) || requestedToolNames.some((name) => typeof name !== "string"))
     ) {
-      throw new Error("toolNames must be an array of strings");
+      throw refusal("toolNames must be an array of strings", 400);
     }
     const toolNames = requestedToolNames as string[] | undefined;
 
@@ -60,18 +65,22 @@ export async function POST(
 
     return NextResponse.json({ success: true, data: result });
   } catch (error) {
+    // Read by its fields: the wrapper that threw may come from another route's bundle.
+    const missingCwd = missingCwdFromBody(error);
     return NextResponse.json({
-      error: error instanceof Error ? error.message : String(error),
+      error: errorMessage(error),
+      ...(missingCwd ? cwdMissingBody(missingCwd) : {}),
+      ...((error as { code?: unknown } | null)?.code === EXTENSION_REPORTED_CODE ? { code: EXTENSION_REPORTED_CODE } : {}),
       ...(commandType === "prompt" && !promptAccepted
         ? { code: "prompt_rejected", accepted: false }
         : {}),
-    }, { status: 500 });
+    }, { status: httpErrorStatus(error) });
   }
 }
 
 // GET /api/agent/[id] - Get current agent state
 export async function GET(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
@@ -82,9 +91,11 @@ export async function GET(
       return NextResponse.json({ running: false });
     }
 
-    const state = await session.send({ type: "get_state" });
+    const state = await session.send({ type: "get_state" }) as Record<string, unknown>;
+    // Status reads leave out the system prompt, most of the reply (agentStatusUrl()).
+    if (new URL(req.url).searchParams.get("systemPrompt") === "0") delete state.systemPrompt;
     return NextResponse.json({ running: true, state });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json({ error: errorMessage(error) }, { status: httpErrorStatus(error) });
   }
 }

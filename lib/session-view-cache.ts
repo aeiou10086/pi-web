@@ -23,6 +23,8 @@ export interface SessionViewSnapshot {
 	/** Oldest entry id currently loaded — the pagination cursor. */
 	oldestEntryId: string | null;
 	hasMore: boolean;
+	/** Turns before `oldestEntryId` (the server's `turnsBefore`). */
+	turnsBefore: number;
 	/** Summary-format branch tree (no bodies) when the server sent one. */
 	summaryTree?: unknown;
 	thinkingLevel: string;
@@ -47,13 +49,24 @@ function cache(): Map<string, SessionViewSnapshot> {
 	return globalThis.__piSessionViewCache;
 }
 
+// A snapshot's size, measured once when it is stored: its messages are never
+// mutated in place. Summing stored sizes replaced a JSON.stringify of every
+// cached session (up to 32 MB) on each store, which ran at every run's end,
+// compaction and session switch.
+const snapshotSizes = new WeakMap<SessionViewSnapshot, number>();
+
 function snapshotBytes(snapshot: SessionViewSnapshot): number {
+	const known = snapshotSizes.get(snapshot);
+	if (known !== undefined) return known;
+	let bytes: number;
 	try {
-		return JSON.stringify(snapshot).length;
+		bytes = JSON.stringify(snapshot).length;
 	} catch {
 		// Circular or non-serializable payload — treat as oversize.
-		return Number.MAX_SAFE_INTEGER;
+		bytes = Number.MAX_SAFE_INTEGER;
 	}
+	snapshotSizes.set(snapshot, bytes);
+	return bytes;
 }
 
 function evictToFit(): void {
@@ -75,15 +88,22 @@ function evictToFit(): void {
 }
 
 export function getSessionViewSnapshot(sessionId: string): SessionViewSnapshot | null {
+	const snapshot = peekSessionViewSnapshot(sessionId);
+	if (!snapshot) return null;
+	// LRU touch.
+	cache().delete(sessionId);
+	cache().set(sessionId, snapshot);
+	return snapshot;
+}
+
+/** The cached snapshot without counting as a use (a prefetch's check). */
+export function peekSessionViewSnapshot(sessionId: string): SessionViewSnapshot | null {
 	const snapshot = cache().get(sessionId);
 	if (!snapshot) return null;
 	if (Date.now() - snapshot.savedAt > TTL_MS) {
 		cache().delete(sessionId);
 		return null;
 	}
-	// LRU touch.
-	cache().delete(sessionId);
-	cache().set(sessionId, snapshot);
 	return snapshot;
 }
 

@@ -1,50 +1,36 @@
 import type { SessionInfo } from "./types";
+import { workspaceKeyOf } from "./workspace-memory";
 
 export interface RecentProject {
   /** Stable server-provided identity used for comparison and Map keys. */
   key: string;
-  /** Original project path used for display and filesystem operations. */
+  /** Local project path or SSH workspace label for display. */
   root: string;
 }
 
-type RemoteIdentity = NonNullable<SessionInfo["remoteWorkspace"]>;
-
-/**
- * Remote identity by local cwd.
- *
- * A remote workspace runs inside `<agentDir>/remote-workspaces/<hash>`, and
- * sub-agent/fork rows inherit that anchor cwd without copying the remote
- * descriptor. Resolve them against a sibling row that still has it, so the
- * anchor path never becomes a project of its own.
- */
-function remoteByCwdOf(sessions: readonly SessionInfo[]): Map<string, RemoteIdentity> {
-  const byCwd = new Map<string, RemoteIdentity>();
-  for (const session of sessions) {
-    if (session.remoteWorkspace && session.cwd) byCwd.set(session.cwd, session.remoteWorkspace);
+/** A transient sibling may have only the anchor cwd. Never infer SSH from a
+ *  shared ordinary cwd: it may also be the name of a local project. */
+function projectLookup(sessions: readonly SessionInfo[]) {
+  const anchors = new Map<string, NonNullable<SessionInfo["remoteWorkspace"]>>();
+  for (const { cwd, remoteWorkspace } of sessions) {
+    if (remoteWorkspace && /[/\\]remote-workspaces[/\\][^/\\]+[/\\]?$/.test(cwd)) {
+      anchors.set(cwd, remoteWorkspace);
+    }
   }
-  return byCwd;
-}
-
-function resolveIdentity(
-  session: SessionInfo,
-  remoteByCwd: ReadonlyMap<string, RemoteIdentity>,
-): { key: string; root: string } {
-  const remote = session.remoteWorkspace
-    ?? (session.cwd ? remoteByCwd.get(session.cwd) : undefined);
-  const key = session.projectKey ?? remote?.workspaceKey ?? session.projectRoot ?? session.cwd;
-  // Remote workspaces are labelled by their SSH identity; the local anchor path
-  // is an implementation detail the user cannot pick.
-  const root = remote?.label ?? session.projectRoot ?? session.cwd;
-  return { key, root };
+  return (session: SessionInfo): RecentProject => {
+    const remote = session.remoteWorkspace ?? anchors.get(session.cwd);
+    if (remote) return { key: remote.workspaceKey, root: remote.label };
+    return { key: workspaceKeyOf(session), root: session.projectRoot ?? session.cwd };
+  };
 }
 
 /** Projects sorted by most recent activity and deduplicated by stable key. */
 export function getRecentProjects(sessions: readonly SessionInfo[]): RecentProject[] {
-  const remoteByCwd = remoteByCwdOf(sessions);
+  const projectOf = projectLookup(sessions);
   const latestByProject = new Map<string, { root: string; modified: string }>();
   for (const session of sessions) {
-    const { key, root } = resolveIdentity(session, remoteByCwd);
-    if (!key || !root) continue;
+    const { key, root } = projectOf(session);
+    if (!root || !key) continue;
     const previous = latestByProject.get(key);
     if (!previous || session.modified > previous.modified) {
       latestByProject.set(key, { root, modified: session.modified });
@@ -60,10 +46,10 @@ export function getProjectActivity(
   runningSessionIds: ReadonlySet<string>,
   unreadSessionIds: ReadonlySet<string>,
 ): Map<string, { running: number; unread: number }> {
-  const remoteByCwd = remoteByCwdOf(sessions);
+  const projectOf = projectLookup(sessions);
   const counts = new Map<string, { running: number; unread: number }>();
   for (const session of sessions) {
-    const { key } = resolveIdentity(session, remoteByCwd);
+    const { key } = projectOf(session);
     if (!key) continue;
     let entry = counts.get(key);
     if (!entry) {
@@ -76,10 +62,7 @@ export function getProjectActivity(
   return counts;
 }
 
-export function sessionsForProject(
-  sessions: readonly SessionInfo[],
-  projectKey: string,
-): SessionInfo[] {
-  const remoteByCwd = remoteByCwdOf(sessions);
-  return sessions.filter((session) => resolveIdentity(session, remoteByCwd).key === projectKey);
+export function sessionsForProject(sessions: readonly SessionInfo[], projectKey: string): SessionInfo[] {
+  const projectOf = projectLookup(sessions);
+  return sessions.filter((session) => projectOf(session).key === projectKey);
 }

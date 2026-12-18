@@ -1,6 +1,7 @@
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { PRESET_FULL } from "./tool-presets";
 import type { SessionEntry } from "./types";
+import { refusal } from "./errors";
 
 export const TOOL_SELECTION_TYPE = "pi-web:tool-selection";
 
@@ -53,7 +54,7 @@ export function readSessionToolSelection(entries: readonly SessionEntry[]): stri
 export function validateSessionToolSelection(tools: unknown): string[] {
   const parsed = parseToolSelectionData({ version: 1, tools });
   if (parsed === undefined || parsed === CLEARED) {
-    throw new Error("toolNames must contain only built-in tool names");
+    throw refusal("toolNames must contain only built-in tool names", 400);
   }
   return parsed;
 }
@@ -66,6 +67,18 @@ export function appendSessionToolSelection(
     version: 1,
     tools: [...tools],
   } satisfies SessionToolSelectionData);
+}
+
+/** The same entry for a session file written by hand (`createSideSession()`). */
+export function createSessionToolSelectionEntry(tools: readonly string[], id: string, parentId: string) {
+  return {
+    type: "custom",
+    customType: TOOL_SELECTION_TYPE,
+    data: { version: 1, tools: [...tools] } satisfies SessionToolSelectionData,
+    id,
+    parentId,
+    timestamp: new Date().toISOString(),
+  };
 }
 
 /** Retract any earlier pin so the session follows settings.json defaultTools again. */

@@ -5,7 +5,7 @@ import * as web from './web/notify.js';
 import * as terminal from './terminal/pi-terminal-notify-0842-r2.ts';
 
 // Exercise the actual sender argument builders, but never launch a process.
-function fixture(rpc) {
+function fixture(rpc, mode, role) {
   const calls = [];
   const handlers = new Map();
   const controller = new AbortController();
@@ -15,7 +15,7 @@ function fixture(rpc) {
     getSessionName: () => session.name,
   };
   const ctx = {
-    mode: rpc ? 'rpc' : 'tui', signal: controller.signal,
+    mode: mode ?? (rpc ? 'rpc' : 'tui'), signal: controller.signal,
     isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: {
       getSessionName: () => session.managerName,
@@ -32,7 +32,7 @@ function fixture(rpc) {
     },
     execute(file, args, opts, done) { calls.push([file, args, opts]); done(null); },
   };
-  if (rpc) web.createWebNotifier(pi, { send: web.createNativeSender(fake) });
+  if (rpc) web.createWebNotifier(pi, { role, send: web.createNativeSender(fake) });
   else terminal.install(pi, { platform: 'darwin', send: terminal.createNativeSender(fake) });
   const emit = (name, event = {}) => handlers.get(name)?.(event, ctx);
   emit('session_start');
@@ -101,3 +101,14 @@ for (const rpc of [true, false]) {
     assert.equal(calls.length, 0);
   });
 }
+
+test('Web TUI requires managed role, RPC input and explicit non-aborted settlement', async () => {
+  for (const [role, aborted, count] of [['prod', false, 1], ['staging', false, 1], ['prod', true, 0], ['prod', undefined, 0], ['', false, 0]]) {
+    const { start, end, emit, calls } = fixture(true, 'tui', role);
+    start(); end(); await emit('agent_settled', { aborted });
+    assert.equal(calls.length, count);
+    emit('input', { source: 'interactive', text: 'not web' });
+    emit('agent_start'); end(); await emit('agent_settled', { aborted: false });
+    assert.equal(calls.length, count);
+  }
+});

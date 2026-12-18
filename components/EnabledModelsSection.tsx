@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { MessageKey } from "@/lib/i18n/types";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import type { EnabledModelsView } from "@/lib/enabled-models";
 import {
@@ -11,6 +12,9 @@ import {
   isLastEnabledModel,
 } from "./enabled-models-helpers";
 import { ConfigButton, ConfigSwitch } from "./SettingsUi";
+import { ModelContextWindow, type ModelContextSettings } from "./ModelContextWindow";
+import { readJsonBody, readJsonOrThrow } from "@/lib/fetch-json";
+import { errorMessage } from "@/lib/errors";
 
 /**
  * Model switches backed by pi's `enabledModels` setting.
@@ -32,7 +36,7 @@ interface CatalogRefreshResponse {
 
 interface Failure {
   /** Translation key for a known refusal. */
-  messageKey?: string;
+  messageKey?: MessageKey;
   /** Raw server text for everything else. */
   message?: string;
 }
@@ -68,7 +72,7 @@ type MutationBody =
       fullyEnabled: string[];
     };
 
-const FAILURE_KEYS: Record<string, string> = {
+const FAILURE_KEYS: Record<string, MessageKey> = {
   "last-model": "models.enabledLastModel",
   "project-scope": "models.enabledProjectScope",
 };
@@ -90,14 +94,13 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
     fetch(`/api/models/enabled${query}`, { signal: controller.signal })
       .then(async (res) => {
-        const data = await res.json() as EnabledModelsView & { error?: string };
-        if (!res.ok || data.error) throw new Error(data.error ?? `HTTP ${res.status}`);
+        const data = await readJsonOrThrow<EnabledModelsView>(res);
         setView(data);
         setFailure(null);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        setFailure({ message: error instanceof Error ? error.message : String(error) });
+        setFailure({ message: errorMessage(error) });
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -122,7 +125,7 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...body, ...(cwd ? { cwd } : {}) }),
         });
-        const data = await res.json() as EnabledModelsView & { error?: string; reason?: string };
+        const data = await readJsonBody<EnabledModelsView & { error?: string; reason?: string }>(res);
         if (!res.ok || data.error) {
           const messageKey = data.reason ? FAILURE_KEYS[data.reason] : undefined;
           setFailure(messageKey ? { messageKey } : { message: data.error ?? `HTTP ${res.status}` });
@@ -130,7 +133,7 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
         }
         setView(data);
       } catch (error) {
-        setFailure({ message: error instanceof Error ? error.message : String(error) });
+        setFailure({ message: errorMessage(error) });
       } finally {
         pendingRef.current = null;
         setPending(null);
@@ -237,29 +240,34 @@ export function EnabledModelsBanner({ controller }: { controller: EnabledModelsC
  *
  * Such a provider has no rows of its own — the panel edits its models directly
  * — so this switch is the whole control, and it is checked only while every one
- * of those models is enabled. Why it cannot move is a tooltip, not a paragraph.
+ * of those models is enabled. Why it cannot move is the note under the detail
+ * header (`EnabledModelsProviderSwitchNote`), which the switch points at: a
+ * tooltip alone never shows on a touch screen.
  */
 export function EnabledModelsProviderSwitch({
   providerId,
   controller,
+  noteId,
 }: {
   providerId: string;
   controller: EnabledModelsController;
+  /** The id `EnabledModelsProviderSwitchNote` renders under the header. */
+  noteId: string;
 }) {
   const { t } = useI18n();
   const { view, loading, pending, failure } = controller;
   const provider = findProviderView(view, providerId);
   const message = failure ? (failure.messageKey ? t(failure.messageKey) : failure.message) : null;
+  const describedBy = providerSwitchBlockKey(controller, providerId) ? noteId : undefined;
 
   if (loading && !view) return null;
-  // Missing from the runtime: edits not saved yet, no models, or a key that
-  // does not work — never a sign-in, so do not send the user looking for one.
   if (!provider) {
     return (
       <ConfigSwitch
         checked={false}
         disabled
-        label={t("models.enabledCustomEmpty")}
+        label={t("models.enabledProviderToggle", { provider: providerId })}
+        describedBy={describedBy}
         onChange={() => {}}
       />
     );
@@ -273,13 +281,39 @@ export function EnabledModelsProviderSwitch({
         checked={toggle.checked}
         loading={pending === `provider:${provider.id}`}
         disabled={pending !== null || toggle.blocked}
-        label={toggle.reason
-          ? t(FAILURE_KEYS[toggle.reason])
-          : t("models.enabledProviderToggle", { provider: provider.name })}
+        label={t("models.enabledProviderToggle", { provider: provider.name })}
+        describedBy={describedBy}
         onChange={(checked) => controller.setProvider(provider.id, checked)}
       />
     </>
   );
+}
+
+/** Why a models.json provider's switch cannot move, as a message key, or null while it can or is not shown. */
+function providerSwitchBlockKey(controller: EnabledModelsController, providerId: string): MessageKey | null {
+  const { view, loading } = controller;
+  if (loading && !view) return null;
+  const provider = findProviderView(view, providerId);
+  // Missing from the runtime: edits not saved yet, no models, or a key that
+  // does not work — never a sign-in, so do not send the user looking for one.
+  if (!provider) return "models.enabledCustomEmpty";
+  const { reason } = enabledModelsProviderToggle(view, provider);
+  return reason ? FAILURE_KEYS[reason] : null;
+}
+
+/** The note under a models.json provider's detail header saying why its switch cannot move. */
+export function EnabledModelsProviderSwitchNote({
+  providerId,
+  controller,
+  id,
+}: {
+  providerId: string;
+  controller: EnabledModelsController;
+  id: string;
+}) {
+  const { t } = useI18n();
+  const key = providerSwitchBlockKey(controller, providerId);
+  return key ? <div id={id} className="config-detail-heading-note">{t(key)}</div> : null;
 }
 
 /** Per-model switches for a provider that owns its own model list. */
@@ -293,7 +327,7 @@ export function EnabledModelsProviderSwitch({
  */
 function useCatalogRefresh(providerId: string, onChanged: () => void) {
   const [refreshing, setRefreshing] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
+  const [note, setNote] = useState<MessageKey | null>(null);
 
   // A note describes the provider it was produced for, never the next one.
   useEffect(() => setNote(null), [providerId]);
@@ -308,8 +342,7 @@ function useCatalogRefresh(providerId: string, onChanged: () => void) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ provider: providerId }),
         });
-        const data = await res.json() as CatalogRefreshResponse;
-        if (!res.ok || data.error) throw new Error(data.error ?? `HTTP ${res.status}`);
+        const data = await readJsonOrThrow<CatalogRefreshResponse>(res);
         if (data.reason === "offline") setNote("models.catalogOffline");
         else if (!data.completed) setNote("models.catalogUnreachable");
         else setNote(data.changed ? "models.catalogUpdated" : "models.catalogUnchanged");
@@ -330,15 +363,21 @@ function useCatalogRefresh(providerId: string, onChanged: () => void) {
 export function EnabledModelsSection({
   providerId,
   controller,
+  contextSettings,
+  emptyCatalogHint,
 }: {
   providerId: string;
   controller: EnabledModelsController;
+  contextSettings?: ModelContextSettings;
+  emptyCatalogHint?: string;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const { view, loading, pending, failure } = controller;
-  const provider = findProviderView(view, providerId);
+  const provider = findProviderView(view, providerId)
+    ?? (emptyCatalogHint && !failure ? { id: providerId, models: [], enabledCount: 0 } : undefined);
   const catalog = useCatalogRefresh(providerId, controller.refresh);
+  const noteId = useId();
 
   useEffect(() => setQuery(""), [providerId]);
 
@@ -356,6 +395,13 @@ export function EnabledModelsSection({
   const filtered = shown.length !== provider.models.length;
   const busy = pending !== null;
   const bulkKey = `provider:${provider.id}`;
+  // Why switches cannot move is visible text they point at: a tooltip never shows on a touch screen.
+  const editable = view?.editable === true;
+  const scopeNoteId = `${noteId}-scope`;
+  const lastModelNoteId = `${noteId}-last`;
+  const contextNoteId = `${noteId}-context`;
+  const disableBlockedByLastModel = editable && !bulk.canDisable && bulk.disableRefs.length > 0;
+  const showLastModelNote = disableBlockedByLastModel || (editable && shown.some((model) => isLastEnabledModel(view, model)));
   // A provider-wide action is resolved server-side so models the browser has
   // not seen yet follow it too; a filtered action names its rows explicitly.
   const runBulk = (enabled: boolean, refs: string[]) => {
@@ -373,6 +419,7 @@ export function EnabledModelsSection({
         <ConfigButton
           size="small"
           disabled={busy || !bulk.canEnable}
+          aria-describedby={editable ? undefined : scopeNoteId}
           onClick={() => runBulk(true, bulk.enableRefs)}
         >
           {filtered ? t("models.enableShown") : t("models.enableAll")}
@@ -380,7 +427,7 @@ export function EnabledModelsSection({
         <ConfigButton
           size="small"
           disabled={busy || !bulk.canDisable}
-          title={!bulk.canDisable && bulk.disableRefs.length > 0 ? t("models.enabledLastModel") : undefined}
+          aria-describedby={!editable ? scopeNoteId : disableBlockedByLastModel ? lastModelNoteId : undefined}
           onClick={() => runBulk(false, bulk.disableRefs)}
         >
           {filtered ? t("models.disableShown") : t("models.disableAll")}
@@ -397,7 +444,8 @@ export function EnabledModelsSection({
 
       {catalog.note && <div className="enabled-models-note">{t(catalog.note)}</div>}
 
-      {!view?.editable && <div className="enabled-models-note">{t("models.enabledProjectScope")}</div>}
+      {!editable && <div id={scopeNoteId} className="enabled-models-note">{t("models.enabledProjectScope")}</div>}
+      {showLastModelNote && <div id={lastModelNoteId} className="enabled-models-note">{t("models.enabledLastModel")}</div>}
       {failure && (
         <div className="enabled-models-error">
           {failure.messageKey ? t(failure.messageKey) : failure.message}
@@ -413,11 +461,15 @@ export function EnabledModelsSection({
           className="enabled-models-filter"
         />
       )}
+      {contextSettings && provider.models.length > 0 && <div id={contextNoteId} className="enabled-models-note">{t("models.contextOverrideHelp")}</div>}
       <div className="enabled-models-list">
         {shown.length === 0 ? (
-          <div className="enabled-models-empty">{t("models.enabledNoMatches")}</div>
+          <div className="enabled-models-empty">{(provider.models.length === 0 && emptyCatalogHint) || t("models.enabledNoMatches")}</div>
         ) : shown.map((model) => {
           const lastOne = isLastEnabledModel(view, model);
+          const override = contextSettings?.overrides?.[model.id];
+          const contextValue = override && typeof override === "object" && !Array.isArray(override)
+            ? (override as Record<string, unknown>).contextWindow : undefined;
           return (
             <div key={model.ref} className="enabled-models-row">
               <span className="enabled-models-row-text">
@@ -429,13 +481,22 @@ export function EnabledModelsSection({
                   {model.thinkingPin}
                 </span>
               )}
+              {contextSettings && (
+                <ModelContextWindow
+                  modelName={model.name}
+                  effective={model.contextWindow}
+                  value={contextValue}
+                  disabled={contextSettings.disabled}
+                  describedBy={contextNoteId}
+                  onChange={(value) => contextSettings.onChange(model.id, value)}
+                />
+              )}
               <ConfigSwitch
                 checked={model.enabled}
                 loading={pending === model.ref}
                 disabled={busy || !view?.editable || lastOne}
-                label={lastOne
-                  ? t("models.enabledLastModel")
-                  : t("models.enabledToggle", { model: model.name })}
+                label={t("models.enabledToggle", { model: model.name })}
+                describedBy={!editable ? scopeNoteId : lastOne ? lastModelNoteId : undefined}
                 onChange={(checked) => controller.setModels(model.ref, [model.ref], checked)}
               />
             </div>

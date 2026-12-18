@@ -3,73 +3,128 @@
 import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
+import { terminalFontSize, useChatAppearance } from "@/hooks/useChatAppearance";
 import { useI18n } from "@/hooks/useI18n";
+import { setTerminalTheme, useTerminalTheme } from "@/hooks/useTerminalTheme";
+import { subscribeFontPreferences } from "@/hooks/useFontPreferences";
+import { readFontWeight } from "@/lib/font-preferences";
+import { createTerminalWriter, terminalRequest, verifyTerminalAttachment } from "@/lib/terminal-client";
+import { isRemoteIoPath } from "@/lib/remote-io-path";
 import { reserveStream } from "@/lib/stream-budget";
-import { createTerminalWriter, terminalRequest } from "@/lib/terminal-client";
+import { pageId, trackEventSource } from "@/lib/page-debug";
+import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import type { TerminalEvent } from "@/lib/terminal-manager";
+import { TERMINAL_XTERM_THEMES } from "@/lib/terminal-theme";
+import { attachTouchPaste, canReadClipboard, keepPasteOutOfTextarea } from "@/lib/terminal-touch-paste";
+import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
 import type { TerminalTab } from "./terminal-tab-state";
 
 interface Props {
   tab: TerminalTab;
   active: boolean;
+  onNew: () => void;
   onRestart: () => void;
   onClosed: () => void;
   onCloseError: () => void;
 }
 
-export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }: Props) {
+function shouldAutofocusTerminal() {
+  // On touch devices, let a real tap focus xterm and open the software keyboard.
+  // Programmatic focus can leave iOS focused without showing its keyboard.
+  return window.matchMedia("(pointer: fine)").matches;
+}
+
+export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onCloseError }: Props) {
   const { t } = useI18n();
   const { id, cwd, restored } = tab;
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const startRef = useRef<Promise<void>>(Promise.resolve());
   const writerRef = useRef<ReturnType<typeof createTerminalWriter> | null>(null);
-  const streamRef = useRef<{ activate(): () => void } | null>(null);
+  const activateRef = useRef<(() => () => void) | null>(null);
   const callbacksRef = useRef({ onClosed, onCloseError });
   callbacksRef.current = { onClosed, onCloseError };
   const [status, setStatus] = useState<"connecting" | "ready" | "exited" | "error">("connecting");
   const [error, setError] = useState<string | null>(null);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [reconnectKey, setReconnectKey] = useState(0);
+  const { modifiers, consumeModifiers, toggleModifier } = useTerminalModifiers();
+  const showExtraKeys = useTerminalExtraKeysVisible();
+  const theme = useTerminalTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const fontSize = terminalFontSize(useChatAppearance().fontSize);
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
+  const refitRef = useRef<() => void>(() => {});
+
+  const sendExtraKey = (key: TerminalExtraKey) => {
+    const terminal = terminalRef.current;
+    if (!terminal) return;
+    const sequence = terminalExtraKeySequence(key, consumeModifiers(), terminal.modes.applicationCursorKeysMode);
+    terminal.input(sequence, true);
+  };
+
+  // The extra keys' Paste key. iOS shows its own Paste button first; dismissing it rejects.
+  const pasteFromClipboard = () => {
+    void navigator.clipboard.readText().then((text) => {
+      if (text) terminalRef.current?.paste(text);
+    }, () => {});
+  };
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     let disposed = false;
     let started = false;
-    let hasSlot = false;
+    let activePanel = false;
+    let suspended = false;
+    let releaseSlot: (() => void) | undefined;
     let events: EventSource | null = null;
     let offset: number | undefined;
     let connected = false;
     let parked = false;
     let exited = false;
     let inputFailed = false;
+    // Each connection's first output is history: what the shell printed before this page
+    // connected. xterm answers the questions in it again (cursor position, colours, device
+    // attributes) and the programs that asked have gone, so the shell would take the answers
+    // as typing. Nothing xterm emits is sent while history is being drawn. A shell this panel
+    // just started has had no page yet: it may still be waiting for the answer (fish 4.1+ asks
+    // for the device attributes at startup), so its first output is answered.
+    let awaitingHistory = false;
+    let drawingHistory = 0;
     setStatus("connecting");
     setError(null);
     setExitCode(null);
 
+    const readTerminalFont = () => {
+      const style = getComputedStyle(container);
+      return {
+        fontFamily: style.getPropertyValue("--font-mono").trim() || "monospace",
+        // Base weights stop at 600, so xterm's default bold (700) stays heavier.
+        fontWeight: readFontWeight(style.getPropertyValue("--font-mono-weight")),
+      };
+    };
     const terminal = new Terminal({
       cursorBlink: true,
-      fontFamily: getComputedStyle(container).getPropertyValue("--font-mono").trim() || "monospace",
-      fontSize: 13,
+      ...readTerminalFont(),
+      fontSize: fontSizeRef.current,
       lineHeight: 1.25,
       scrollback: 8000,
       screenReaderMode: true,
       disableStdin: true,
-      theme: {
-        background: "#111318", foreground: "#d7dce5", cursor: "#60a5fa",
-        selectionBackground: "#365b8a",
-        black: "#1d222b", red: "#f87171", green: "#4ade80", yellow: "#facc15",
-        blue: "#60a5fa", magenta: "#c084fc", cyan: "#22d3ee", white: "#e5e7eb",
-        brightBlack: "#6b7280", brightRed: "#fca5a5", brightGreen: "#86efac",
-        brightYellow: "#fde047", brightBlue: "#93c5fd", brightMagenta: "#d8b4fe",
-        brightCyan: "#67e8f9", brightWhite: "#ffffff",
-      },
+      theme: TERMINAL_XTERM_THEMES[themeRef.current],
     });
     terminalRef.current = terminal;
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(container);
+    const screen = terminal.element?.querySelector<HTMLElement>(".xterm-screen");
+    const detachTouchPaste = terminal.element && screen && terminal.textarea && window.matchMedia("(any-pointer: coarse)").matches
+      ? attachTouchPaste(terminal.element, screen, terminal.textarea)
+      : () => {};
+    const detachPasteGuard = terminal.textarea ? keepPasteOutOfTextarea(terminal.textarea) : () => {};
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
       const key = event.key.toLowerCase();
@@ -86,107 +141,127 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
       setStatus("error");
     });
     writerRef.current = writer;
+    // During a history write, xterm also emits automatic replies. Only an
+    // actual keystroke has an onKey immediately before its onData.
+    let keyboard = false;
+    const onKey = terminal.onKey(() => {
+      keyboard = true;
+      queueMicrotask(() => { keyboard = false; });
+    });
     const onData = terminal.onData((data) => {
-      if ((connected || parked) && !exited && !inputFailed && container.offsetWidth && container.offsetHeight) writer.write(data);
+      // The ordered POST writer belongs to this PTY, not the output socket.
+      // Accept the first key even before the new EventSource opens. Never
+      // forward xterm's own answers to replayed history or a hidden panel.
+      if (activePanel && (connected || parked) && !exited && !inputFailed && (!drawingHistory || keyboard)
+        && container.offsetWidth && container.offsetHeight) {
+        writer.write(applyTerminalModifiers(data, consumeModifiers()));
+      }
     });
     const fitAndResize = () => {
       if (!container.offsetWidth || !container.offsetHeight) return;
       fit.fit();
     };
     const onResize = terminal.onResize(({ cols, rows }) => {
-      if (connected && !exited && !inputFailed) writer.resize(cols, rows);
+      if (!connected || exited || inputFailed) return;
+      writer.resize(Math.max(2, cols), Math.max(2, rows));
     });
+    refitRef.current = fitAndResize;
     const resizeObserver = new ResizeObserver(fitAndResize);
     resizeObserver.observe(container);
+    const updateFont = () => {
+      if (disposed) return;
+      const font = readTerminalFont();
+      terminal.options.fontFamily = font.fontFamily;
+      terminal.options.fontWeight = font.fontWeight;
+      fitAndResize();
+    };
+    const unsubscribeFonts = subscribeFontPreferences(updateFont);
 
-    const connect = () => {
-      if (!started || !hasSlot || disposed || exited || !navigator.onLine) return;
-      events?.close();
-      events = new EventSource(`/api/terminal/${encodeURIComponent(id)}/events${offset === undefined ? "" : `?after=${offset}`}`);
+    const disconnect = () => {
+      parked = connected = false;
+      terminal.options.disableStdin = true;
+      releaseSlot?.();
+      releaseSlot = undefined;
+    };
+    const attach = () => {
+      // `holder`: the page, for the Debug panel's connected pages.
+      const query = new URLSearchParams({ holder: pageId() });
+      if (offset !== undefined) query.set("after", String(offset));
+      events = trackEventSource("terminal", new EventSource(`/api/terminal/${encodeURIComponent(id)}/events?${query}`), cwd);
       events.onmessage = (message) => {
         const event = JSON.parse(message.data) as TerminalEvent;
         if (event.type === "output") {
+          const history = awaitingHistory;
+          awaitingHistory = false;
           if (event.reset) terminal.reset();
           else if (offset !== undefined && event.offset <= offset) return;
-          terminal.write(event.data);
+          if (history && event.data) {
+            drawingHistory += 1;
+            terminal.write(event.data, () => { drawingHistory -= 1; });
+          } else {
+            terminal.write(event.data);
+          }
           offset = event.offset;
         } else {
           exited = true;
-          connected = false;
-          terminal.options.disableStdin = true;
-          events?.close();
+          disconnect();
           setExitCode(event.type === "exit" ? event.exitCode : null);
           setStatus("exited");
         }
       };
       events.onopen = () => {
+        // Also runs when the browser reconnects the stream by itself.
+        awaitingHistory = restored || reconnectKey > 0 || offset !== undefined;
         parked = false;
         connected = true;
         if (inputFailed) return;
         terminal.options.disableStdin = false;
         setStatus("ready");
         fitAndResize();
-        writer.resize(terminal.cols, terminal.rows);
-        if (container.offsetWidth && container.offsetHeight) terminal.focus();
+        writer.resize(Math.max(2, terminal.cols), Math.max(2, terminal.rows));
+        if (shouldAutofocusTerminal() && container.offsetWidth && container.offsetHeight) terminal.focus();
       };
       events.onerror = () => {
         if (disposed || exited) return;
-        parked = false;
-        connected = false;
+        parked = connected = false;
         terminal.options.disableStdin = true;
-        setStatus(events?.readyState === EventSource.CLOSED ? "error" : "connecting");
+        if (events?.readyState === EventSource.CLOSED) {
+          disconnect();
+          setStatus("error");
+        } else if (!inputFailed) setStatus("connecting");
+      };
+      return () => {
+        // Parking is not a network failure. A second park before onopen
+        // must preserve input eligibility, too.
+        parked = (connected || parked) && !exited && !inputFailed;
+        connected = false;
+        if (events) {
+          events.onopen = events.onmessage = events.onerror = null;
+          events.close();
+          events = null;
+        }
+        if (parked && !disposed) setStatus("connecting");
+      };
+    };
+    const connect = () => {
+      if (releaseSlot || !activePanel || !started || suspended || disposed || exited || !navigator.onLine) return;
+      releaseSlot = reserveStream("panel", attach);
+    };
+    activateRef.current = () => {
+      activePanel = true;
+      connect();
+      return () => {
+        activePanel = false;
+        releaseSlot?.();
+        releaseSlot = undefined;
       };
     };
 
-    startRef.current = (async () => {
-      fitAndResize();
-      if (restored || reconnectKey > 0) {
-        // Restoring a tab must never silently launch a replacement shell.
-        await terminalRequest(`/api/terminal/${encodeURIComponent(id)}`);
-      } else {
-        await terminalRequest("/api/terminal", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, cwd, cols: terminal.cols, rows: terminal.rows }),
-        });
-      }
-      if (disposed) return;
-      started = true;
-      connect();
-    })().catch((reason: Error) => {
-      if (disposed) return;
-      setError(reason.message);
-      setStatus("error");
-    });
-
-    const pageHide = () => {
-      parked = false;
-      connected = false;
-      terminal.options.disableStdin = true;
-      events?.close();
-      if (!disposed && !exited && !inputFailed) setStatus("connecting");
-    };
-    // Keep the shell, not the socket. Reconnect from the last output offset
-    // on activation. No input or shell creation is retried by the heartbeat.
-    streamRef.current = {
-      activate() {
-        hasSlot = true;
-        connect();
-        return () => {
-          // Parking is not a transport failure. Input uses a separate ordered
-          // POST to this same PTY: don't drop keys typed immediately as a
-          // previously connected panel becomes visible and awaits its slot.
-          hasSlot = false;
-          parked = (connected || parked) && !exited && !inputFailed;
-          connected = false;
-          events?.close();
-          if (parked && !disposed) setStatus("connecting");
-        };
-      },
-    };
+    // Keep only the record (including bounded output after exit) while a
+    // mounted tab is detached. This never creates a shell or resends input.
     let renewing = false;
-    const heartbeat = setInterval(async () => {
-      if (disposed || !started || connected || exited || renewing || !navigator.onLine) return;
+    const renew = async () => {
+      if (renewing || disposed || !started || connected || suspended || exited || !navigator.onLine) return;
       renewing = true;
       try {
         await terminalRequest(`/api/terminal/${encodeURIComponent(id)}`, {
@@ -194,38 +269,92 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ type: "keep_alive" }),
         });
-      } catch { /* reconnect reports an expired terminal */ }
+      } catch { /* a reconnect reports a missing terminal */ }
       finally { renewing = false; }
-    }, 30_000);
-    const pageShow = (event: PageTransitionEvent) => { if (event.persisted) connect(); };
+    };
+    const heartbeat = setInterval(() => void renew(), 30_000);
+
+    startRef.current = (async () => {
+      fitAndResize();
+      // Restoration is a lookup only. Verify the PTY before even an online
+      // event can attach this tab to a previous (possibly local) shell.
+      const restoring = restored || reconnectKey > 0;
+      const remote = isRemoteIoPath(cwd);
+      const result = restoring
+        ? await terminalRequest(`/api/terminal/${encodeURIComponent(id)}`)
+        : await terminalRequest("/api/terminal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, cwd, cols: terminal.cols, rows: terminal.rows, ...(remote ? { remote: true } : {}) }),
+        });
+      verifyTerminalAttachment(result, id, remote, restoring ? cwd : undefined);
+      if (disposed) return;
+      started = true;
+      // A restored, initially inactive tab has verified the existing PTY
+      // but has never held a socket on this page. Its first key is valid.
+      if (restoring && !suspended && navigator.onLine && !inputFailed) {
+        parked = true;
+        terminal.options.disableStdin = false;
+      }
+      connect();
+      if (restored || reconnectKey > 0) void renew();
+    })().catch((reason: Error) => {
+      if (disposed) return;
+      setError(reason.message);
+      setStatus("error");
+    });
+
+    const pageHide = () => {
+      suspended = true;
+      disconnect();
+      if (!exited && !inputFailed) setStatus("connecting");
+    };
+    const resume = () => { suspended = false; connect(); void renew(); };
+    const pageShow = (event: PageTransitionEvent) => { if (event.persisted) resume(); };
     window.addEventListener("pagehide", pageHide);
     window.addEventListener("pageshow", pageShow);
     window.addEventListener("offline", pageHide);
-    window.addEventListener("online", connect);
+    window.addEventListener("online", resume);
     return () => {
       disposed = true;
-      streamRef.current = null;
+      activateRef.current = null;
       clearInterval(heartbeat);
-      events?.close();
+      disconnect();
       void writer.stop();
       resizeObserver.disconnect();
+      unsubscribeFonts();
+      onKey.dispose();
       onData.dispose();
       onResize.dispose();
       window.removeEventListener("pagehide", pageHide);
       window.removeEventListener("pageshow", pageShow);
       window.removeEventListener("offline", pageHide);
-      window.removeEventListener("online", connect);
+      window.removeEventListener("online", resume);
+      detachTouchPaste();
+      detachPasteGuard();
       terminal.dispose();
       terminalRef.current = null;
+      refitRef.current = () => {};
     };
-  }, [id, cwd, restored, reconnectKey]);
+  }, [id, cwd, restored, reconnectKey, consumeModifiers]);
 
   useEffect(() => {
-    const stream = streamRef.current;
-    if (!active || !stream) return;
-    terminalRef.current?.focus();
-    return reserveStream("panel", () => stream.activate());
-  }, [active, id, cwd, restored, reconnectKey]);
+    if (terminalRef.current) terminalRef.current.options.theme = TERMINAL_XTERM_THEMES[theme];
+  }, [theme]);
+
+  useEffect(() => {
+    const terminal = terminalRef.current;
+    if (!terminal || terminal.options.fontSize === fontSize) return;
+    // A refit sends the new cols/rows to the shell through onResize, as a font change does.
+    terminal.options.fontSize = fontSize;
+    refitRef.current();
+  }, [fontSize]);
+
+  useEffect(() => {
+    if (!active || tab.closing) return;
+    if (shouldAutofocusTerminal()) terminalRef.current?.focus();
+    return activateRef.current?.();
+  }, [active, tab.closing, id, cwd, restored, reconnectKey, consumeModifiers]);
 
   useEffect(() => {
     if (!tab.closing) return;
@@ -245,31 +374,53 @@ export function TerminalPanel({ tab, active, onRestart, onClosed, onCloseError }
     return () => { cancelled = true; };
   }, [id, tab.closing]);
 
+  const nextTheme = theme === "dark" ? "light" : "dark";
+  const themeLabel = nextTheme === "light" ? "terminal.lightTheme" : "terminal.darkTheme";
+
   return (
-    <section className="terminal-panel" aria-label={t("terminal.title")}>
+    <section className="terminal-panel" data-terminal-theme={theme} aria-label={t("terminal.title")}>
       <header className="terminal-panel-header">
         <div className="terminal-panel-path">
           <span className={`terminal-status-dot is-${status}`} title={t(`terminal.${status}`)} />
-          <span title={cwd}>{cwd}</span>
+          <span title={cwd}>{isRemoteIoPath(cwd) ? `SSH · ${cwd}` : cwd}</span>
         </div>
-        {status === "error" && (
-          <button type="button" onClick={() => setReconnectKey((key) => key + 1)} disabled={Boolean(tab.closing)} title={t("terminal.reconnect")} aria-label={t("terminal.reconnect")}>
+        <div className="terminal-panel-actions">
+          {status === "error" && (
+            <button type="button" onClick={() => setReconnectKey((key) => key + 1)} disabled={Boolean(tab.closing)} title={t("terminal.reconnect")} aria-label={t("terminal.reconnect")}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2" />
+              </svg>
+            </button>
+          )}
+          <button type="button" onClick={() => setTerminalTheme(nextTheme)} title={t(themeLabel)} aria-label={t(themeLabel)}>
+            {nextTheme === "light" ? (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            )}
+          </button>
+          <button type="button" onClick={onNew} title={t("terminal.new")} aria-label={t("terminal.new")}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2" />
+              <path d="M12 5v14M5 12h14" />
             </svg>
           </button>
-        )}
-        <button type="button" onClick={onRestart} disabled={Boolean(tab.closing)} title={t("terminal.restart")} aria-label={t("terminal.restart")}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M20 11a8 8 0 1 0-2.34 5.66" /><polyline points="20 4 20 11 13 11" />
-          </svg>
-        </button>
+          <button type="button" onClick={onRestart} disabled={Boolean(tab.closing)} title={t("terminal.restart")} aria-label={t("terminal.restart")}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2.34 5.66" /><polyline points="20 4 20 11 13 11" />
+            </svg>
+          </button>
+        </div>
       </header>
       <div>
         {error && <div className="terminal-panel-error" role="alert">{error}</div>}
         {status === "exited" && <div className="terminal-panel-exit" role="status">{exitCode === null ? t("terminal.exited") : t("terminal.exitCode", { code: exitCode })}</div>}
       </div>
       <div className="terminal-xterm"><div ref={containerRef} className="terminal-xterm-host" /></div>
+      {showExtraKeys && <TerminalExtraKeys modifiers={modifiers} onKey={sendExtraKey} onToggleModifier={toggleModifier} onPaste={canReadClipboard() ? pasteFromClipboard : undefined} />}
     </section>
   );
 }

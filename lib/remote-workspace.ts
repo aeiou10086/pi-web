@@ -1,9 +1,14 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, normalize as normalizePath, sep } from "node:path";
+import { dirname, join, normalize as normalizePath } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { writePrivateFileAtomicSync } from "./atomic-file";
+import { parseRemoteWorkspaceKey, REMOTE_IDENTITY_PREFIX } from "./remote-workspace-key";
+import { quoteShellWord, splitShellWords } from "./shell-words";
+
+export { isRemoteWorkspaceKey, parseRemoteWorkspaceKey, type ParsedRemoteWorkspaceKey } from "./remote-workspace-key";
 
 /**
  * Remote workspace support for pi-web (Option A).
@@ -19,7 +24,6 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
  * (host/port/username) never contain "/".
  */
 
-const REMOTE_IDENTITY_PREFIX = "remote:ssh:";
 const DEFAULT_SSH_PORT = 22;
 
 /** Custom session-entry type the pi-ssh-remote extension scans to auto-connect. */
@@ -52,7 +56,7 @@ export interface RemoteWorkspace {
 }
 
 export interface RemoteConnectInput {
-  /** ssh_config Host alias — resolved via `ssh -G`. Takes precedence over host/port/username. */
+  /** ssh_config Host alias — resolved via `ssh -G` for fields not supplied explicitly. */
   alias?: string;
   host?: string;
   port?: number;
@@ -78,43 +82,6 @@ export function buildRemoteWorkspaceKey(
   return `${REMOTE_IDENTITY_PREFIX}${host.trim().toLowerCase()}:${port ?? DEFAULT_SSH_PORT}:${username.trim()}:${normalizePosixPath(cwd)}`;
 }
 
-export interface ParsedRemoteWorkspaceKey {
-  kind: "ssh";
-  host: string;
-  port: number;
-  username: string;
-  workspacePath: string;
-}
-
-/** Parses a remote workspace key; returns null for non-remote or malformed keys. */
-export function parseRemoteWorkspaceKey(identity: string): ParsedRemoteWorkspaceKey | null {
-  if (!identity.startsWith(REMOTE_IDENTITY_PREFIX)) return null;
-  const rest = identity.slice(REMOTE_IDENTITY_PREFIX.length);
-  let cursor = 0;
-  const segments: string[] = [];
-  for (let index = 0; index < 3; index += 1) {
-    const next = rest.indexOf(":", cursor);
-    if (next <= cursor) return null;
-    segments.push(rest.slice(cursor, next));
-    cursor = next + 1;
-  }
-  const workspacePath = rest.slice(cursor);
-  if (!workspacePath.startsWith("/")) return null;
-  const port = Number.parseInt(segments[1] ?? "", 10);
-  if (!Number.isInteger(port) || port <= 0 || port > 65_535) return null;
-  return {
-    kind: "ssh",
-    host: segments[0] ?? "",
-    port,
-    username: segments[2] ?? "",
-    workspacePath,
-  };
-}
-
-export function isRemoteWorkspaceKey(identity: string): boolean {
-  return parseRemoteWorkspaceKey(identity) !== null;
-}
-
 export function quotePosixShellArg(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
@@ -135,8 +102,8 @@ export function resolveDefaultIdentityFile(): string | undefined {
 }
 
 function toValidPort(raw: string | undefined): number | undefined {
-  if (!raw) return undefined;
-  const port = Number.parseInt(raw, 10);
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const port = Number(raw);
   return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : undefined;
 }
 
@@ -146,7 +113,7 @@ export function resolveSshConfigAlias(
   configPath = join(homedir(), ".ssh", "config"),
 ): Promise<Partial<ResolvedSshTarget>> {
   return new Promise((resolvePromise) => {
-    if (!existsSync(configPath)) {
+    if (!alias || alias.startsWith("-") || !existsSync(configPath)) {
       resolvePromise({});
       return;
     }
@@ -203,7 +170,7 @@ export function resolveSshConfigAlias(
 
 export function buildSshCommand(target: ResolvedSshTarget): string {
   const parts = ["ssh"];
-  if (target.identityFile) parts.push("-i", target.identityFile);
+  if (target.identityFile) parts.push("-i", quoteShellWord(target.identityFile));
   parts.push(`${target.username}@${target.host}`);
   if (target.port !== DEFAULT_SSH_PORT) parts.push("-p", String(target.port));
   return parts.join(" ");
@@ -217,6 +184,9 @@ export async function resolveRemoteTarget(input: RemoteConnectInput): Promise<Re
   if (!host) throw new Error("SSH host is required");
   const port = input.port ?? aliasResult.port ?? DEFAULT_SSH_PORT;
   const username = input.username?.trim() || aliasResult.username || "root";
+  if (!validTarget(host, username) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error("Invalid SSH target");
+  }
   const identityFile =
     expandHomeToken(input.identityFile ?? "") ||
     (input.identityFile === undefined ? resolveDefaultIdentityFile() : undefined) ||
@@ -224,22 +194,36 @@ export async function resolveRemoteTarget(input: RemoteConnectInput): Promise<Re
   return { host, port, username, ...(identityFile ? { identityFile } : {}) };
 }
 
-/** Parses a full `ssh [-i key] [-p port] [-l user] user@host` command. */
+function validTarget(host: string, username: string): boolean {
+  return !!host && !!username && !/^\-|[\s/@]/.test(host) && !/^\-|[\s/:]/.test(username);
+}
+
+/** Accept -p after the destination too: both existing endpoint writers emit it there. */
 export function parseSshCommand(command: string): ResolvedSshTarget | undefined {
-  const tokens = command.trim().split(/\s+/);
-  if (!tokens[0] || tokens[0] !== "ssh") return undefined;
+  const parsed = splitShellWords(command);
+  if (!parsed.ok) return undefined;
+  const tokens = parsed.words.map((word) => word.text);
+  if (tokens[0] !== "ssh") return undefined;
   let identityFile: string | undefined;
   let port = DEFAULT_SSH_PORT;
   let username: string | undefined;
   let hostPart: string | undefined;
   for (let index = 1; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (token === "-i") { identityFile = tokens[++index]; continue; }
-    if (token === "-p") { const parsed = toValidPort(tokens[++index]); if (parsed) port = parsed; continue; }
-    if (token === "-l") { username = tokens[++index]; continue; }
-    if (token.startsWith("-")) return undefined;
+    if (token === "-i" || token === "-p" || token === "-l") {
+      const value = tokens[++index];
+      if (!value) return undefined;
+      if (token === "-i") identityFile = value;
+      else if (token === "-l") username = value;
+      else {
+        const parsedPort = toValidPort(value);
+        if (!parsedPort) return undefined;
+        port = parsedPort;
+      }
+      continue;
+    }
+    if (token.startsWith("-") || hostPart !== undefined) return undefined;
     hostPart = token;
-    break;
   }
   if (!hostPart) return undefined;
   const at = hostPart.lastIndexOf("@");
@@ -247,8 +231,9 @@ export function parseSshCommand(command: string): ResolvedSshTarget | undefined 
     username = hostPart.slice(0, at);
     hostPart = hostPart.slice(at + 1);
   }
-  if (!hostPart) return undefined;
-  return { host: hostPart, port, username: username ?? "root", ...(identityFile ? { identityFile } : {}) };
+  username ??= "root";
+  if (!validTarget(hostPart, username)) return undefined;
+  return { host: hostPart, port, username, ...(identityFile ? { identityFile } : {}) };
 }
 
 export async function resolveRemoteHome(target: ResolvedSshTarget): Promise<string> {
@@ -433,9 +418,7 @@ function remoteAnchorSidecarPath(anchorDir: string): string {
 /** True when a local path is exactly a remote anchor dir (`<agentDir>/remote-workspaces/<hash>`). */
 export function isRemoteAnchorDir(localPath: string): boolean {
   const remoteRoot = join(getAgentDir(), "remote-workspaces");
-  const normalized = normalizePath(localPath);
-  if (!normalized.startsWith(remoteRoot + sep)) return false;
-  return !normalized.slice(remoteRoot.length + 1).includes(sep);
+  return dirname(normalizePath(localPath)) === remoteRoot;
 }
 
 /**
@@ -444,12 +427,13 @@ export function isRemoteAnchorDir(localPath: string): boolean {
  * surviving every navigation/race.
  */
 export function writeRemoteWorkspaceSidecar(remote: RemoteWorkspace): void {
-  const anchorDir = remote.anchorDir ?? ensureRemoteAnchorDir(remote.workspaceKey);
+  const anchorDir = ensureRemoteAnchorDir(remote.workspaceKey);
   const withAnchor = { ...remote, anchorDir };
-  writeFileSync(remoteAnchorSidecarPath(anchorDir), JSON.stringify(withAnchor, null, 2) + "\n", { mode: 0o600 });
+  writePrivateFileAtomicSync(remoteAnchorSidecarPath(anchorDir), JSON.stringify(withAnchor, null, 2) + "\n");
 }
 
 export function readRemoteWorkspaceSidecar(anchorDir: string): RemoteWorkspace | null {
+  if (!isRemoteAnchorDir(anchorDir)) return null;
   try {
     const parsed = JSON.parse(readFileSync(remoteAnchorSidecarPath(anchorDir), "utf8"));
     return parseRemoteWorkspaceData(parsed) ?? null;
@@ -464,19 +448,24 @@ export function parseRemoteWorkspaceData(value: unknown): RemoteWorkspace | unde
   const data = value as Partial<RemoteWorkspace>;
   if (
     typeof data.workspaceKey !== "string"
-    || typeof data.command !== "string"
-    || typeof data.cwd !== "string"
+    || typeof data.command !== "string" || !data.command.trim()
+    || typeof data.cwd !== "string" || !data.cwd
   ) return undefined;
+  // Old rows need only the key, command and cwd. Never accept a local path
+  // as a remote key or take an anchor directory from the serialized data.
+  const key = parseRemoteWorkspaceKey(data.workspaceKey);
+  if (!key || key.workspacePath !== normalizePosixPath(data.cwd)) return undefined;
+  const host = typeof data.host === "string" && data.host ? data.host : key.host;
   return {
     workspaceKey: data.workspaceKey,
     label: typeof data.label === "string" && data.label
       ? data.label
-      : `${data.username ?? "root"}@${data.host ?? ""}:${data.cwd}`,
+      : `${key.username}@${host}:${data.cwd}`,
     command: data.command,
     cwd: data.cwd,
-    host: typeof data.host === "string" ? data.host : "",
-    port: typeof data.port === "number" ? data.port : 22,
-    username: typeof data.username === "string" ? data.username : "root",
+    host,
+    port: key.port,
+    username: key.username,
     ...(typeof data.identityFile === "string" ? { identityFile: data.identityFile } : {}),
   };
 }

@@ -1,4 +1,15 @@
-export async function terminalRequest(path: string, options?: RequestInit): Promise<{ id?: string; cwd?: string }> {
+interface TerminalResponse { id?: string; cwd?: string; remote?: boolean }
+
+/** A restored tab must never attach to an older local shell with the same
+ * anchor cwd, or to another SSH workspace. Old local replies have no flag. */
+export function verifyTerminalAttachment(result: TerminalResponse, id: string, remote: boolean, restoredCwd?: string): void {
+  if (result.id !== id || (result.remote ?? false) !== remote
+    || (remote && restoredCwd && result.cwd?.replace(/\\/g, "/") !== restoredCwd.replace(/\\/g, "/"))) {
+    throw new Error("Terminal belongs to a different workspace");
+  }
+}
+
+export async function terminalRequest(path: string, options?: RequestInit): Promise<TerminalResponse> {
   const response = await fetch(path, { ...options, signal: AbortSignal.timeout(15_000) });
   const data = await response.json().catch(() => {
     throw new Error(`Terminal request failed (HTTP ${response.status}): server returned an empty or invalid JSON response. Check the pi-web server log.`);

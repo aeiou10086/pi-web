@@ -1,4 +1,4 @@
-import { readdir, realpath, stat } from "fs/promises";
+import { mkdir, readdir, realpath, stat } from "fs/promises";
 import { homedir } from "os";
 import path from "path";
 
@@ -38,9 +38,14 @@ export async function listWindowsDrives(): Promise<BrowsableDirectory[]> {
   return candidates.filter((drive): drive is BrowsableDirectory => drive !== null);
 }
 
+/** `~/x`, and on Windows also `~\x`, names x in the home folder. */
+export function isHomeRelative(directory: string, platform: NodeJS.Platform = process.platform): boolean {
+  return directory.startsWith("~/") || (platform === "win32" && directory.startsWith("~\\"));
+}
+
 export function normalizeDirectory(directory: string): string {
   if (directory === "~") return homedir();
-  if (directory.startsWith("~/")) return path.resolve(homedir(), directory.slice(2));
+  if (isHomeRelative(directory)) return path.resolve(homedir(), directory.slice(2));
   return path.resolve(directory);
 }
 
@@ -55,6 +60,25 @@ export function getParentDirectory(directory: string): string | null {
 
 export async function resolveDirectory(directory: string): Promise<string> {
   return realpath(normalizeDirectory(directory));
+}
+
+export function isValidDirectoryName(name: string): boolean {
+  return Boolean(name) && name !== "." && name !== ".." && !/[\\/\0]/.test(name);
+}
+
+export async function createDirectory(parentDirectory: string, name: string): Promise<string> {
+  const directoryName = name.trim();
+  if (!isValidDirectoryName(directoryName)) {
+    throw new Error("Directory name must be a single folder name");
+  }
+
+  const resolvedParent = await resolveDirectory(parentDirectory);
+  const parentStat = await stat(resolvedParent);
+  if (!parentStat.isDirectory()) throw new Error("Parent path is not a directory");
+
+  const createdPath = path.join(resolvedParent, directoryName);
+  await mkdir(createdPath);
+  return realpath(createdPath);
 }
 
 export async function listDirectories(directory: string): Promise<BrowsableDirectory[]> {

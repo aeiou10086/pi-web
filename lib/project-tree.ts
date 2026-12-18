@@ -1,4 +1,7 @@
 import type { BranchPreview } from "@/lib/types";
+import { withoutMessageSignatures } from "./message-signatures";
+import { isRecord } from "./is-record";
+import { sliceText } from "./text-cut";
 
 // BranchNavigator still traverses recursively, so keep the response tree shallow.
 export const MAX_PROJECTED_TREE_DEPTH = 200;
@@ -77,10 +80,6 @@ type ProjectableTreeNode<T> = {
   branchPreview?: BranchPreview;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function appendPreviewText(current: string, value: unknown): string {
   if (typeof value !== "string" || current.length > MAX_BRANCH_PREVIEW_LENGTH) return current;
   const normalized = value.replace(/\s+/g, " ").trim();
@@ -116,7 +115,7 @@ function previewForEntry(entry: ProjectableEntry): BranchPreview | undefined {
   }
 
   if (text.length > MAX_BRANCH_PREVIEW_LENGTH) {
-    text = text.slice(0, MAX_BRANCH_PREVIEW_LENGTH) + "…";
+    text = `${sliceText(text, 0, MAX_BRANCH_PREVIEW_LENGTH)}…`;
   } else if (!text) {
     text = hasImage
       ? "[image]"
@@ -162,12 +161,18 @@ export function projectTreeForResponse<T extends ProjectableTreeNode<T>>(
     }
   }
 
-  const cloneNode = (node: T, compressedEntryIds?: string[], branchPreview?: BranchPreview): T => ({
-    ...node,
-    children: [],
-    ...(compressedEntryIds?.length ? { compressedEntryIds } : {}),
-    ...(branchPreview ? { branchPreview } : {}),
-  });
+  const cloneNode = (node: T, compressedEntryIds?: string[], branchPreview?: BranchPreview): T => {
+    const message = node.entry.type === "message"
+      ? withoutMessageSignatures(node.entry.message)
+      : node.entry.message;
+    return {
+      ...node,
+      entry: message === node.entry.message ? node.entry : { ...node.entry, message },
+      children: [],
+      ...(compressedEntryIds?.length ? { compressedEntryIds } : {}),
+      ...(branchPreview ? { branchPreview } : {}),
+    };
+  };
   const projectedRoots = nodes.map((node) => cloneNode(node, undefined, previewForEntry(node.entry)));
   const tasks = nodes.map((source, index) => ({
     source,

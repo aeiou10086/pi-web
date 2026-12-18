@@ -1,4 +1,6 @@
-import { normalize, parse, sep } from "path";
+import { realpathSync } from "fs";
+import { dirname, join, normalize, parse, relative, resolve, sep } from "path";
+import { isWindowsPathSyntax } from "./at-path";
 
 // ============================================================================
 // Path primitives.
@@ -21,10 +23,9 @@ import { normalize, parse, sep } from "path";
 // case-insensitive, so raw string equality silently fails on both counts.
 // ============================================================================
 
-const WINDOWS_ABSOLUTE_RE = /^[a-zA-Z]:[\\/]/;
-
+/** `C:\\`, `C:/`, `\\\\host\\share` or `//host/share`. */
 export function isWindowsAbsolutePath(filePath: string): boolean {
-  return WINDOWS_ABSOLUTE_RE.test(filePath) || filePath.startsWith("\\\\") || filePath.startsWith("//");
+  return isWindowsPathSyntax(filePath) || filePath.startsWith("//");
 }
 
 /** Rebuild an absolute filesystem path from Next.js catch-all route segments. */
@@ -77,4 +78,36 @@ export function samePath(a: string, b: string): boolean {
     return normalizedA.toLowerCase() === normalizedB.toLowerCase();
   }
   return normalizedA === normalizedB;
+}
+
+/**
+ * One path with every symlink in it that exists resolved, the missing remainder kept
+ * as written. `samePath()` compares lexically and leaves symlinks to the caller, and
+ * this is what that means in practice: `/tmp` and `/var/folders/…` are links on
+ * macOS, so a folder reached through one is not the same *string* as what the
+ * filesystem and git name it, though it is the same place. A deleted file has nothing
+ * of its own to resolve, so its nearest existing ancestor is what gets resolved.
+ */
+export function resolveExistingPath(target: string): string {
+  const absolute = resolve(target);
+  let candidate = absolute;
+  for (;;) {
+    try {
+      return join(realpathSync(candidate), relative(candidate, absolute));
+    } catch {
+      const parent = dirname(candidate);
+      if (parent === candidate) return absolute;
+      candidate = parent;
+    }
+  }
+}
+
+/** `path` resolved, then its real path when it exists; the resolved path when it does not. */
+export function realPathOrResolved(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }

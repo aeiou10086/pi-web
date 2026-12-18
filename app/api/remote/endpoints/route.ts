@@ -1,134 +1,78 @@
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NextResponse } from "next/server";
 import { writePrivateFileAtomicSync } from "@/lib/atomic-file";
 import { readSshConfigHosts, toSshCommand } from "@/lib/ssh-config";
+import { parseSshCommand } from "@/lib/remote-workspace";
+import { errorMessage } from "@/lib/errors";
 
-export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-interface EndpointConfig {
-  sshCommand?: string;
-  remoteCwd?: string;
-  note?: string;
-  [key: string]: unknown;
-}
+type SavedEndpoint = { sshCommand?: string; remoteCwd?: string; note?: string };
+type History = { activeEndpoint?: string; endpoints?: Record<string, SavedEndpoint> };
 
-interface RemoteConfigFile {
-  activeEndpoint?: string;
-  endpoints?: Record<string, EndpointConfig>;
-  [key: string]: unknown;
-}
-
-interface EndpointEntry {
-  key: string;
-  sshCommand?: string;
-  remoteCwd?: string;
-  note?: string;
-  /** Primary source: live `~/.ssh/config` host, or an endpoint only the pi-ssh-remote extension remembers. */
-  source: "ssh-config" | "saved";
-  /** ssh_config Host alias. */
-  alias?: string;
-  /** True when the pi-ssh-remote extension also has a saved record for this key, so it can be forgotten here. */
-  deletable?: boolean;
-}
-
-function endpointFilePath(): string {
+function historyPath() {
   return join(getAgentDir(), "ssh-remote-config.json");
 }
 
-async function readRemoteConfig(): Promise<RemoteConfigFile> {
+function history(): History {
   try {
-    return JSON.parse(await readFile(endpointFilePath(), "utf8")) as RemoteConfigFile;
-  } catch {
-    return {};
+    const config = JSON.parse(readFileSync(historyPath(), "utf8"));
+    if (!config || typeof config !== "object" || Array.isArray(config)
+      || (config.endpoints !== undefined && (!config.endpoints || typeof config.endpoints !== "object" || Array.isArray(config.endpoints)))) {
+      throw new Error("Invalid SSH history");
+    }
+    return config;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
   }
 }
 
-/**
- * Lists remote targets for the directory picker.
- *
- * `~/.ssh/config` is the primary source (re-read on every request, so editing it
- * takes effect immediately); records saved by the pi-ssh-remote extension are
- * merged onto the matching host and kept as a "history" tail for hosts that are
- * no longer declared in the config, so they can be forgotten from the UI.
- */
+// Don't return arbitrary extension data. A stale saved command may not point at
+// the same destination any more, so never silently retarget a config row.
+function savedFields(key: string, saved?: SavedEndpoint) {
+  const target = typeof saved?.sshCommand === "string" ? parseSshCommand(saved.sshCommand) : undefined;
+  return {
+    sshCommand: target && `${target.username}@${target.host}:${target.port}` === key ? saved?.sshCommand : undefined,
+    remoteCwd: typeof saved?.remoteCwd === "string" ? saved.remoteCwd : undefined,
+    note: typeof saved?.note === "string" ? saved.note : undefined,
+  };
+}
+
 export async function GET() {
   try {
-    const config = await readRemoteConfig();
-    const savedEntries = Object.entries(config.endpoints ?? {}).map(([key, endpoint]) => ({
-      key,
-      sshCommand: endpoint.sshCommand,
-      remoteCwd: endpoint.remoteCwd,
-      note: endpoint.note,
-    }));
-    const savedByKey = new Map(savedEntries.map((endpoint) => [endpoint.key, endpoint]));
-
-    let fromSshConfig: EndpointEntry[] = [];
-    try {
-      fromSshConfig = readSshConfigHosts()
-        .map((host) => {
-          const key = `${host.username}@${host.host}:${host.port}`;
-          const saved = savedByKey.get(key);
-          savedByKey.delete(key);
-          return {
-            key,
-            // Prefer the command the extension actually connected with when there is one.
-            sshCommand: saved?.sshCommand ?? toSshCommand(host),
-            ...(saved?.remoteCwd ? { remoteCwd: saved.remoteCwd } : {}),
-            ...(saved?.note ? { note: saved.note } : {}),
-            source: "ssh-config" as const,
-            alias: host.alias,
-            ...(saved ? { deletable: true } : {}),
-          };
-        })
-        .sort((left, right) => (left.alias ?? left.key).localeCompare(right.alias ?? right.key));
-    } catch {
-      fromSshConfig = [];
-    }
-
-    const history: EndpointEntry[] = [...savedByKey.values()].map((endpoint) => ({
-      key: endpoint.key,
-      sshCommand: endpoint.sshCommand,
-      ...(endpoint.remoteCwd ? { remoteCwd: endpoint.remoteCwd } : {}),
-      ...(endpoint.note ? { note: endpoint.note } : {}),
-      source: "saved" as const,
-      deletable: true,
-    }));
-
-    return NextResponse.json({
-      activeEndpoint: config.activeEndpoint,
-      endpoints: [...fromSshConfig, ...history],
+    const config = history();
+    const saved = new Map(Object.entries(config.endpoints ?? {}));
+    const hosts = readSshConfigHosts().sort((a, b) => a.alias.localeCompare(b.alias)).map((host) => {
+      const key = `${host.username}@${host.host}:${host.port}`;
+      const fields = savedFields(key, saved.get(key));
+      const deletable = saved.delete(key);
+      return { ...fields, key, source: "ssh-config", alias: host.alias, deletable, sshCommand: fields.sshCommand ?? toSshCommand(host) };
     });
+    const tail = [...saved].map(([key, entry]) => ({ key, ...savedFields(key, entry), source: "saved", deletable: true }));
+    return NextResponse.json({ activeEndpoint: config.activeEndpoint, endpoints: [...hosts, ...tail] });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
 
-/**
- * DELETE /api/remote/endpoints?key=user@host:port — forgets a saved endpoint
- * (note, remembered remote cwd, explicit identity). Hosts declared in
- * `~/.ssh/config` stay listed; only the saved record is dropped.
- */
-export async function DELETE(req: Request) {
+// Forget only an extension history entry. No await between read and atomic rewrite.
+export async function DELETE(request: Request) {
   try {
-    const key = new URL(req.url).searchParams.get("key")?.trim();
-    if (!key) return NextResponse.json({ error: "缺少 key 参数" }, { status: 400 });
-
-    const config = await readRemoteConfig();
-    const endpoints = { ...(config.endpoints ?? {}) };
-    if (!(key in endpoints)) {
+    const key = new URL(request.url).searchParams.get("key")?.trim();
+    if (!key) return NextResponse.json({ error: "Missing endpoint key" }, { status: 400 });
+    const config = history();
+    if (!config.endpoints || !Object.hasOwn(config.endpoints, key)) {
       return NextResponse.json({ success: true, removed: false });
     }
-    delete endpoints[key];
-
-    const next: RemoteConfigFile = { ...config, endpoints };
-    if (next.activeEndpoint === key) delete next.activeEndpoint;
-
-    writePrivateFileAtomicSync(endpointFilePath(), `${JSON.stringify(next, null, 2)}\n`);
+    delete config.endpoints[key];
+    if (config.activeEndpoint === key) delete config.activeEndpoint;
+    writePrivateFileAtomicSync(historyPath(), `${JSON.stringify(config, null, 2)}\n`);
     return NextResponse.json({ success: true, removed: true });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }

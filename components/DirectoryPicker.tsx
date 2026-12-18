@@ -1,9 +1,12 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState, type CSSProperties } from "react";
+import { type CSSProperties, type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { SshDirectoryPicker } from "./SshDirectoryPicker";
+import type { sshTarget } from "@/lib/ssh-project";
 import { createPortal } from "react-dom";
 import { useI18n } from "@/hooks/useI18n";
-import type { RemoteWorkspace } from "@/lib/remote-workspace";
+import { readJsonOrThrow } from "@/lib/fetch-json";
+import { errorMessage } from "@/lib/errors";
 
 interface DirectoryEntry {
   name: string;
@@ -18,12 +21,69 @@ interface BrowseResponse {
   error?: string;
 }
 
+interface CreateDirectoryResponse {
+  success?: boolean;
+  path?: string;
+  error?: string;
+}
+
+const panelSurfaceStyle: CSSProperties = {
+  overflow: "hidden",
+  background: "var(--bg)",
+  border: "1px solid var(--border)",
+  borderRadius: 10,
+  boxShadow: "0 8px 32px rgba(0,0,0,0.18)",
+};
+
+const textInputStyle: CSSProperties = {
+  height: 36,
+  padding: "0 10px",
+  border: "1px solid var(--border)",
+  borderRadius: 6,
+  outline: "none",
+  background: "var(--bg-panel)",
+  color: "var(--text)",
+  fontFamily: "var(--font-mono)",
+  fontSize: 12,
+};
+
+const actionButtonStyle: CSSProperties = {
+  padding: "6px 16px",
+  borderRadius: 6,
+  fontSize: 13,
+};
+
+const primaryActionStyle: CSSProperties = {
+  ...actionButtonStyle,
+  border: 0,
+  background: "var(--accent)",
+  color: "var(--accent-contrast)",
+  fontWeight: 600,
+};
+
+const secondaryActionStyle: CSSProperties = {
+  ...actionButtonStyle,
+  border: "1px solid var(--border)",
+  background: "none",
+  color: "var(--text-muted)",
+};
+
 async function loadDirectories(directory?: string): Promise<BrowseResponse> {
   const query = directory ? `?path=${encodeURIComponent(directory)}` : "";
   const response = await fetch(`/api/cwd/browse${query}`);
-  const data = await response.json() as BrowseResponse;
-  if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+  const data = await readJsonOrThrow<BrowseResponse>(response);
   return data;
+}
+
+async function createDirectory(parentPath: string, name: string): Promise<string> {
+  const response = await fetch("/api/cwd/browse", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: parentPath, name }),
+  });
+  const data = await readJsonOrThrow<CreateDirectoryResponse>(response);
+  if (!data.path) throw new Error(`HTTP ${response.status}`);
+  return data.path;
 }
 
 function FolderIcon() {
@@ -48,26 +108,17 @@ function isWindowsDriveRoot(directory: string): boolean {
   return /^[a-zA-Z]:[\\/]?$/.test(directory);
 }
 
-interface SavedEndpoint {
-  key: string;
-  sshCommand?: string;
-  remoteCwd?: string;
-  note?: string;
-  source?: "saved" | "ssh-config";
-  alias?: string;
-  deletable?: boolean;
-}
-
 interface Props {
   onCancel: () => void;
   onSelect: (path: string) => void;
-  onSelectRemote?: (remote: RemoteWorkspace) => void;
+  onSelectRemote?: (target: ReturnType<typeof sshTarget>) => void;
   initialPath?: string;
   busy?: boolean;
   error?: string | null;
 }
 
 export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPath, busy = false, error }: Props) {
+  const [ssh, setSsh] = useState(false);
   const { t } = useI18n();
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
   const [currentPath, setCurrentPath] = useState("");
@@ -77,124 +128,44 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
   const [drives, setDrives] = useState<DirectoryEntry[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [directoryName, setDirectoryName] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const backdropPressRef = useRef(false);
+  const createBackdropPressRef = useRef(false);
+  const pathInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(false);
+  // Each listing is numbered, and only the newest one's answer applies: an
+  // earlier one answering late (dev's StrictMode opens with two) neither lists
+  // over it nor ends its loading.
+  const browseRef = useRef(0);
+  // Counts edits of the path field. A listing that answers after the person
+  // typed shows its folder but keeps their text, which Select then browses.
+  const editRef = useRef(0);
 
-  const [mode, setMode] = useState<"local" | "remote">("local");
-  const [endpoints, setEndpoints] = useState<SavedEndpoint[]>([]);
-  const [endpointsLoading, setEndpointsLoading] = useState(false);
-  const [remoteBusy, setRemoteBusy] = useState(false);
-  const [remoteError, setRemoteError] = useState<string | null>(null);
-  const [selectedEndpoint, setSelectedEndpoint] = useState<string | null>(null);
-  const [aliasInput, setAliasInput] = useState("");
-  const [hostInput, setHostInput] = useState("");
-  const [portInput, setPortInput] = useState("");
-  const [usernameInput, setUsernameInput] = useState("root");
-  const [identityInput, setIdentityInput] = useState("");
-  const [remoteCwdInput, setRemoteCwdInput] = useState("");
-  const [remoteBrowseOpen, setRemoteBrowseOpen] = useState(false);
-  const [remoteBrowsePath, setRemoteBrowsePath] = useState("/");
-  const [remoteBrowseParent, setRemoteBrowseParent] = useState<string | null>(null);
-  const [remoteBrowseDirs, setRemoteBrowseDirs] = useState<{ name: string; path: string }[]>([]);
-  const [remoteBrowseLoading, setRemoteBrowseLoading] = useState(false);
-  const [remoteBrowseError, setRemoteBrowseError] = useState<string | null>(null);
-
-  const switchMode = useCallback((next: "local" | "remote") => {
-    setMode(next);
-    setRemoteError(null);
-    if (next === "remote" && endpoints.length === 0 && !endpointsLoading) {
-      setEndpointsLoading(true);
-      void fetch("/api/remote/endpoints")
-        .then((r) => r.json().catch(() => ({})))
-        .then((d: { endpoints?: SavedEndpoint[] }) => setEndpoints(d.endpoints ?? []))
-        .catch(() => setEndpoints([]))
-        .finally(() => setEndpointsLoading(false));
-    }
-  }, [endpoints.length, endpointsLoading]);
-
-  const submitRemote = useCallback(async (event?: FormEvent<HTMLFormElement>) => {
-    event?.preventDefault();
-    if (remoteBusy) return;
-    setRemoteBusy(true);
-    setRemoteError(null);
-    const endpoint = endpoints.find((e) => e.key === selectedEndpoint);
-    const cwd = remoteCwdInput.trim() || endpoint?.remoteCwd || "~";
-    const body: Record<string, unknown> = endpoint?.sshCommand
-      ? { command: endpoint.sshCommand, cwd }
-      : {
-          ...(aliasInput.trim() ? { alias: aliasInput.trim() } : { host: hostInput.trim() }),
-          ...(portInput.trim() ? { port: Number(portInput.trim()) } : {}),
-          ...(usernameInput.trim() ? { username: usernameInput.trim() } : {}),
-          ...(identityInput.trim() ? { identityFile: identityInput.trim() } : {}),
-          cwd,
-        };
-    try {
-      const res = await fetch("/api/remote/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json().catch(() => ({})) as { remote?: RemoteWorkspace; error?: string };
-      if (!res.ok || !data.remote) {
-        setRemoteError(data.error ?? `HTTP ${res.status}`);
-        return;
-      }
-      onSelectRemote?.(data.remote);
-    } catch (e) {
-      setRemoteError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setRemoteBusy(false);
-    }
-  }, [aliasInput, endpoints, hostInput, identityInput, onSelectRemote, portInput, remoteBusy, remoteCwdInput, selectedEndpoint, usernameInput]);
-
-  const browseRemote = useCallback(async (path: string) => {
-    if (remoteBrowseLoading) return;
-    setRemoteBrowseLoading(true);
-    setRemoteBrowseError(null);
-    const endpoint = endpoints.find((e) => e.key === selectedEndpoint);
-    const body: Record<string, unknown> = endpoint?.sshCommand
-      ? { command: endpoint.sshCommand, path }
-      : {
-          ...(aliasInput.trim() ? { alias: aliasInput.trim() } : { host: hostInput.trim() }),
-          ...(portInput.trim() ? { port: Number(portInput.trim()) } : {}),
-          ...(usernameInput.trim() ? { username: usernameInput.trim() } : {}),
-          ...(identityInput.trim() ? { identityFile: identityInput.trim() } : {}),
-          path,
-        };
-    try {
-      const res = await fetch("/api/remote/browse", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json().catch(() => ({})) as { path?: string; parentPath?: string | null; directories?: { name: string; path: string }[]; error?: string };
-      if (!res.ok || data.error) {
-        setRemoteBrowseError(data.error ?? `HTTP ${res.status}`);
-        return;
-      }
-      setRemoteBrowsePath(data.path ?? path);
-      setRemoteBrowseParent(data.parentPath ?? null);
-      setRemoteBrowseDirs(data.directories ?? []);
-    } catch (e) {
-      setRemoteBrowseError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setRemoteBrowseLoading(false);
-    }
-  }, [aliasInput, endpoints, hostInput, identityInput, portInput, remoteBrowseLoading, selectedEndpoint, usernameInput]);
-
-  const navigateTo = useCallback(async (directory?: string) => {
+  // Resolves to the listed folder's path, or null when it could not be listed
+  // or a newer listing took its place.
+  const navigateTo = useCallback(async (directory?: string): Promise<string | null> => {
+    const browse = ++browseRef.current;
+    const edit = editRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const data = await loadDirectories(directory);
+      if (browse !== browseRef.current) return null;
       const nextPath = data.path ?? directory ?? "/";
       setCurrentPath(nextPath);
       setParentDirectory(data.parentPath ?? null);
-      setPathInput(nextPath);
+      if (edit === editRef.current) setPathInput(nextPath);
       setDirectories(data.directories ?? []);
       setDrives(data.drives ?? null);
+      return nextPath;
     } catch (cause) {
-      setLoadError(cause instanceof Error ? cause.message : String(cause));
+      if (browse === browseRef.current) setLoadError(errorMessage(cause));
+      return null;
     } finally {
-      setLoading(false);
+      if (browse === browseRef.current) setLoading(false);
     }
   }, []);
 
@@ -203,64 +174,109 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
     void navigateTo(initialPath || undefined);
   }, [initialPath, navigateTo]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  // Select and Go are disabled while they check, which drops focus to the page,
+  // where Escape stops the running agent instead of closing the picker. A
+  // refusal puts focus back in the field, to retype or dismiss.
+  useEffect(() => {
+    if (loadError || error) pathInputRef.current?.focus();
+  }, [loadError, error]);
+
   const handlePathSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const candidate = pathInput.trim();
     if (candidate) void navigateTo(candidate);
   };
-  const forgetEndpoint = useCallback(async (key: string) => {
-    try {
-      const res = await fetch(`/api/remote/endpoints?key=${encodeURIComponent(key)}`, { method: "DELETE" });
-      if (!res.ok) return;
-      const refreshed = await fetch("/api/remote/endpoints")
-        .then((r) => r.json().catch(() => ({})))
-        .then((d: { endpoints?: SavedEndpoint[] }) => d.endpoints ?? [])
-        .catch(() => null);
-      if (refreshed) setEndpoints(refreshed);
-      else setEndpoints((prev) => prev.filter((endpoint) => endpoint.key !== key));
-      if (selectedEndpoint === key) setSelectedEndpoint(null);
-    } catch {
-      // Deleting a history record is best-effort; keep the list as-is on failure.
-    }
-  }, [selectedEndpoint]);
 
-  const savedEndpoints = endpoints.filter((endpoint) => endpoint.source !== "ssh-config");
-  const sshConfigEndpoints = endpoints.filter((endpoint) => endpoint.source === "ssh-config");
-  const selectEndpoint = (endpoint: SavedEndpoint) => {
-    setSelectedEndpoint(endpoint.key);
-    setRemoteCwdInput(endpoint.remoteCwd ?? "");
-    if (endpoint.alias) setAliasInput(endpoint.alias);
+  const closeCreateDialog = () => {
+    if (creating) return;
+    setCreateOpen(false);
+    setDirectoryName("");
+    setCreateError(null);
   };
-  const hasUncommittedPath = pathInput.trim() !== currentPath;
-  const canSelect = Boolean(currentPath) && !hasUncommittedPath && !busy;
+
+  // Open the new directory rather than selecting it, so "Select this folder" stays the
+  // picker's only commit point and nested folders can be created the same way.
+  const handleCreateDirectory = async () => {
+    const name = directoryName.trim();
+    if (!currentPath || !name || creating) return;
+
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const createdPath = await createDirectory(currentPath, name);
+      setCreateOpen(false);
+      setDirectoryName("");
+      await navigateTo(createdPath);
+    } catch (cause) {
+      setCreateError(errorMessage(cause));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  // A typed path that is not the listed folder needs no Go first: Select browses
+  // it, as Go does, and selects the browse route's realpath, so one folder is
+  // one cwd however it was typed (case, a link, `..`, a trailing slash), like
+  // pi's process.cwd(). A path that cannot be listed shows Go's error here.
+  // "New directory" still waits for the list, which is where it creates.
+  const typedPath = pathInput.trim();
+  const hasUncommittedPath = typedPath !== currentPath;
+  const canSelect = Boolean(typedPath) && !busy && !loading;
+  const canCreate = Boolean(currentPath) && !hasUncommittedPath && !busy && !loading;
   const canNavigateUp = Boolean(parentDirectory) || isWindowsDriveRoot(currentPath);
-  const fieldStyle: CSSProperties = {
-    minWidth: 0, height: 34, padding: "0 10px", border: "1px solid var(--border)",
-    borderRadius: 6, outline: "none", background: "var(--bg-panel)", color: "var(--text)",
-    fontFamily: "var(--font-mono)", fontSize: 12,
+
+  const handleSelect = async () => {
+    const path = hasUncommittedPath ? await navigateTo(typedPath) : currentPath;
+    // Cancelled while it browsed: nothing is selected.
+    if (path && mountedRef.current) onSelect(path);
   };
 
   if (!portalTarget) return null;
 
   return createPortal(
     <div
-      className="directory-picker-backdrop"
+      className="directory-picker-backdrop motion-open-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={t("directoryPicker.selectDirectory")}
+      onPointerDown={(event) => {
+        backdropPressRef.current = event.target === event.currentTarget;
+      }}
       onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel();
+        // A click's target is the common ancestor of where the press started and
+        // ended, so selecting text in the path input and releasing on the backdrop
+        // dispatches a backdrop click. Only a press that began on the backdrop
+        // dismisses the picker.
+        const pressedBackdrop = backdropPressRef.current;
+        backdropPressRef.current = false;
+        if (pressedBackdrop && event.target === event.currentTarget && !busy) onCancel();
+      }}
+      onPointerCancel={() => {
+        backdropPressRef.current = false;
       }}
       onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape" && !busy) onCancel();
       }}
       style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.35)" }}
     >
-      <div className="directory-picker-panel" style={{ width: 520, maxWidth: "calc(100vw - 16px)", height: "min(620px, calc(100dvh - 16px))", maxHeight: "calc(100dvh - 16px)", display: "flex", flexDirection: "column", overflow: "hidden", background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 10, boxShadow: "0 8px 32px rgba(0,0,0,0.18)" }}>
+      <div className="directory-picker-panel motion-open-dialog" style={{ ...panelSurfaceStyle, position: "relative", width: 520, maxWidth: "calc(100vw - 16px)", height: "min(620px, calc(100dvh - 16px))", maxHeight: "calc(100dvh - 16px)", display: "flex", flexDirection: "column" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0, padding: "12px 18px", borderBottom: "1px solid var(--border)" }}>
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ color: "var(--text)", fontWeight: 700, fontSize: 15 }}>{t("directoryPicker.selectDirectory")}</div>
           </div>
+          {onSelectRemote && <button type="button" style={secondaryActionStyle} disabled={busy || createOpen}
+            onClick={() => {
+              // Invalidate an in-flight local Select before changing modes.
+              if (!ssh) { browseRef.current++; setLoading(false); }
+              else void navigateTo(currentPath || initialPath || undefined);
+              setSsh(!ssh);
+            }}>{ssh ? t("directoryPicker.local") : "SSH"}</button>}
           <button
             type="button"
             onClick={onCancel}
@@ -273,122 +289,7 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6, flexShrink: 0, padding: "10px 14px 0" }}>
-          <button
-            type="button"
-            onClick={() => switchMode("local")}
-            style={{ flex: 1, padding: "6px 0", border: "1px solid var(--border)", borderRadius: 6, background: mode === "local" ? "var(--accent)" : "var(--bg-panel)", color: mode === "local" ? "var(--accent-contrast)" : "var(--text-muted)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
-          >
-            {t("directoryPicker.selectDirectory")}
-          </button>
-          {onSelectRemote && (
-            <button
-              type="button"
-              onClick={() => switchMode("remote")}
-              style={{ flex: 1, padding: "6px 0", border: "1px solid var(--border)", borderRadius: 6, background: mode === "remote" ? "var(--accent)" : "var(--bg-panel)", color: mode === "remote" ? "var(--accent-contrast)" : "var(--text-muted)", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
-            >
-              SSH 远程
-            </button>
-          )}
-        </div>
-
-        {mode === "remote" && (
-          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "auto", padding: "10px 14px", gap: 8 }}>
-            {endpointsLoading ? (
-              <div style={{ color: "var(--text-dim)", fontSize: 11 }}>加载远程端点…</div>
-            ) : endpoints.length === 0 ? (
-              <div style={{ color: "var(--text-dim)", fontSize: 11 }}>暂无远程端点：~/.ssh/config 里没有可用主机，也没有保存过连接。</div>
-            ) : (
-              <div>
-                <div style={{ color: "var(--text-muted)", fontSize: 11, marginBottom: 2 }}>远程端点</div>
-                <div style={{ color: "var(--text-dim)", fontSize: 10, marginBottom: 6 }}>
-                  主数据来自 ~/.ssh/config（自动同步）；不在 config 里的历史端点可点 × 删除
-                </div>
-                {[...sshConfigEndpoints, ...savedEndpoints].map((endpoint) => {
-                  const isHistory = endpoint.source !== "ssh-config";
-                  return (
-                    <div key={endpoint.key} style={{ display: "flex", alignItems: "stretch", gap: 4, marginBottom: 4 }}>
-                      <button
-                        type="button"
-                        title={endpoint.sshCommand}
-                        onClick={() => selectEndpoint(endpoint)}
-                        style={{ flex: 1, minWidth: 0, textAlign: "left", padding: "6px 8px", border: "1px solid var(--border)", borderRadius: 5, background: selectedEndpoint === endpoint.key ? "var(--bg-hover)" : "none", color: "var(--text)", cursor: "pointer", fontSize: 11, fontFamily: "var(--font-mono)" }}
-                      >
-                        <span style={{ fontWeight: 600 }}>{endpoint.alias ?? endpoint.key}</span>
-                        {endpoint.alias ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.key}</span> : null}
-                        {endpoint.note ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.note}</span> : null}
-                        {endpoint.remoteCwd ? <span style={{ color: "var(--text-dim)" }}> · {endpoint.remoteCwd}</span> : null}
-                        <span style={{ color: isHistory ? "#b45309" : "var(--text-dim)", fontSize: 10 }}>
-                          {"  "}{isHistory ? "历史" : "config"}
-                        </span>
-                      </button>
-                      {endpoint.deletable && (
-                        <button
-                          type="button"
-                          title="从历史端点中删除（不影响 ~/.ssh/config）"
-                          aria-label={`删除端点 ${endpoint.key}`}
-                          onClick={() => void forgetEndpoint(endpoint.key)}
-                          style={{ width: 26, padding: 0, border: "1px solid var(--border)", borderRadius: 5, background: "none", color: "var(--text-dim)", cursor: "pointer", fontSize: 13, lineHeight: 1 }}
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <form onSubmit={(event) => void submitRemote(event)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <input type="text" value={aliasInput} onChange={(event) => setAliasInput(event.target.value)} placeholder="ssh 别名（~/.ssh/config，可选）" style={fieldStyle} />
-              <input type="text" value={hostInput} onChange={(event) => setHostInput(event.target.value)} placeholder="主机 IP / 域名" style={fieldStyle} />
-              <div style={{ display: "flex", gap: 6 }}>
-                <input type="text" value={usernameInput} onChange={(event) => setUsernameInput(event.target.value)} placeholder="用户" style={{ ...fieldStyle, flex: 1 }} />
-                <input type="text" value={portInput} onChange={(event) => setPortInput(event.target.value)} placeholder="端口" style={{ ...fieldStyle, width: 70 }} />
-              </div>
-              <input type="text" value={identityInput} onChange={(event) => setIdentityInput(event.target.value)} placeholder="私钥路径（可选，默认用默认密钥）" style={fieldStyle} />
-              <input type="text" value={remoteCwdInput} onChange={(event) => setRemoteCwdInput(event.target.value)} placeholder="远端工作目录（留空用默认，如 /root）" style={fieldStyle} />
-              <div style={{ display: "flex", gap: 6 }}>
-                <button type="button" onClick={() => {
-                  const opening = !remoteBrowseOpen;
-                  setRemoteBrowseOpen(opening);
-                  if (opening) void browseRemote(remoteBrowsePath === "/" && remoteCwdInput.trim().startsWith("/") ? remoteCwdInput.trim() : remoteBrowsePath);
-                }} style={{ flex: 1, padding: "5px 8px", border: "1px solid var(--border)", borderRadius: 6, background: "none", color: "var(--text-muted)", fontSize: 11, cursor: "pointer" }}>
-                  {remoteBrowseOpen ? "收起浏览" : "浏览远端目录"}
-                </button>
-              </div>
-              {remoteBrowseOpen && (
-                <div style={{ border: "1px solid var(--border)", borderRadius: 6, padding: 6, display: "flex", flexDirection: "column", gap: 4, maxHeight: 170, overflowY: "auto" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <button type="button" onClick={() => void browseRemote(remoteBrowseParent ?? "/")} disabled={!remoteBrowseParent || remoteBrowseLoading} style={{ width: 24, height: 24, border: "1px solid var(--border)", borderRadius: 5, background: "var(--bg-hover)", color: "var(--text-muted)", cursor: remoteBrowseParent && !remoteBrowseLoading ? "pointer" : "default", opacity: remoteBrowseParent && !remoteBrowseLoading ? 1 : 0.45, fontSize: 12 }}>↑</button>
-                    <span style={{ flex: 1, fontFamily: "var(--font-mono)", fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text)" }}>{remoteBrowsePath}</span>
-                    <button type="button" onClick={() => { setRemoteCwdInput(remoteBrowsePath); setRemoteBrowseOpen(false); }} style={{ padding: "3px 8px", border: "1px solid var(--accent)", borderRadius: 5, background: "none", color: "var(--accent)", fontSize: 11, cursor: "pointer" }}>选此目录</button>
-                  </div>
-                  {remoteBrowseLoading ? (
-                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>加载中…</div>
-                  ) : remoteBrowseError ? (
-                    <div style={{ fontSize: 11, color: "#dc2626" }}>{remoteBrowseError}</div>
-                  ) : remoteBrowseDirs.length === 0 ? (
-                    <div style={{ fontSize: 11, color: "var(--text-dim)" }}>无子目录</div>
-                  ) : (
-                    remoteBrowseDirs.map((dir) => (
-                      <button key={dir.path} type="button" onClick={() => void browseRemote(dir.path)} style={{ width: "100%", textAlign: "left", padding: "4px 8px", border: "1px solid transparent", borderRadius: 5, background: "none", color: "var(--text-muted)", cursor: "pointer", fontSize: 11, fontFamily: "var(--font-mono)" }}>
-                        📁 {dir.name}
-                      </button>
-                    ))
-                  )}
-                </div>
-              )}
-              {remoteError && <div style={{ color: "#dc2626", fontSize: 11 }}>{remoteError}</div>}
-              <button type="submit" disabled={remoteBusy} style={{ padding: "7px 12px", border: 0, borderRadius: 6, background: "var(--accent)", color: "var(--accent-contrast)", fontSize: 13, fontWeight: 600, opacity: remoteBusy ? 0.6 : 1, cursor: remoteBusy ? "default" : "pointer" }}>
-                {remoteBusy ? "连接中…" : "连接并打开远程工作区"}
-              </button>
-            </form>
-          </div>
-        )}
-
-        {mode === "local" && (
-        <>
+        {ssh && onSelectRemote ? <SshDirectoryPicker t={t} onSelect={onSelectRemote} /> : <>
         <form onSubmit={handlePathSubmit} style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, padding: "10px 14px", borderBottom: "1px solid var(--border)" }}>
           <button className="directory-picker-back" type="button" onClick={() => void navigateTo(parentDirectory ?? undefined)} disabled={loading || !canNavigateUp} title={t("directoryPicker.goToParent")} aria-label={t("directoryPicker.goToParent")} style={{ width: 36, height: 36, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, border: "1px solid var(--border)", borderRadius: 6, background: "var(--bg-hover)", color: "var(--text-muted)", cursor: canNavigateUp ? "pointer" : "default", opacity: canNavigateUp ? 1 : 0.45 }}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -399,19 +300,21 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
             {t("directoryPicker.directoryPath")}
           </label>
           <input
+            ref={pathInputRef}
             className="directory-picker-path"
             id="directory-path"
             type="text"
             value={pathInput}
-            placeholder="/path/to/project or ~/project"
+            placeholder={t("directoryPicker.pathPlaceholder")}
             autoFocus
             autoComplete="off"
             spellCheck={false}
             onChange={(event) => {
+              editRef.current += 1;
               setPathInput(event.target.value);
               setLoadError(null);
             }}
-            style={{ minWidth: 0, flex: 1, height: 36, padding: "0 10px", border: "1px solid var(--border)", borderRadius: 6, outline: "none", background: "var(--bg-panel)", color: "var(--text)", fontFamily: "var(--font-mono)", fontSize: 12 }}
+            style={{ ...textInputStyle, minWidth: 0, flex: 1 }}
           />
           <button
             className="directory-picker-action"
@@ -464,26 +367,114 @@ export function DirectoryPicker({ onCancel, onSelect, onSelectRemote, initialPat
           ) : (
             <div style={{ padding: 8, color: "var(--text-dim)", fontSize: 11 }}>{t("directoryPicker.noSubdirectories")}</div>
           )}
-          {(loadError || error) && <div style={{ padding: "8px", color: "#dc2626", fontSize: 11 }}>{loadError ?? error}</div>}
+          {(loadError || error) && <div style={{ padding: "8px", color: "var(--danger)", fontSize: 11 }}>{loadError ?? error}</div>}
         </div>
-        </>
-        )}
 
         <div className="directory-picker-footer" style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 10, flexShrink: 0, padding: "10px 18px", borderTop: "1px solid var(--border)" }}>
-          <button className="directory-picker-action" type="button" onClick={onCancel} disabled={busy || remoteBusy} style={{ padding: "6px 14px", border: "1px solid var(--border)", borderRadius: 6, background: "none", color: "var(--text-muted)", cursor: busy || remoteBusy ? "default" : "pointer", fontSize: 13 }}>{t("i18n.cancel")}</button>
-          {mode === "local" && (
           <button
             className="directory-picker-action"
             type="button"
-            onClick={() => onSelect(currentPath)}
+            onClick={() => {
+              setCreateOpen(true);
+              setCreateError(null);
+            }}
+            disabled={!canCreate}
+            style={{ ...secondaryActionStyle, marginRight: "auto", opacity: canCreate ? 1 : 0.6, cursor: canCreate ? "pointer" : "default" }}
+          >
+            {t("directoryPicker.newDirectory")}
+          </button>
+          <button className="directory-picker-action" type="button" onClick={onCancel} disabled={busy} style={{ ...secondaryActionStyle, cursor: busy ? "default" : "pointer" }}>{t("i18n.cancel")}</button>
+          <button
+            className="directory-picker-action"
+            type="button"
+            onClick={() => void handleSelect()}
             disabled={!canSelect}
-            title={hasUncommittedPath ? t("directoryPicker.openBeforeSelecting") : t("directoryPicker.selectCurrentDirectory")}
-            style={{ padding: "6px 16px", border: 0, borderRadius: 6, background: "var(--accent)", color: "var(--accent-contrast)", fontSize: 13, fontWeight: 600, opacity: canSelect ? 1 : 0.6, cursor: canSelect ? "pointer" : "default" }}
+            title={hasUncommittedPath && typedPath ? t("directoryPicker.selectTypedPath", { path: typedPath }) : t("directoryPicker.selectCurrentDirectory")}
+            style={{ ...primaryActionStyle, opacity: canSelect ? 1 : 0.6, cursor: canSelect ? "pointer" : "default" }}
           >
             {busy ? t("i18n.checking") : t("directoryPicker.selectThisFolder")}
           </button>
-          )}
         </div>
+
+        </>}
+        {createOpen && (
+          <div
+            className="motion-open-backdrop"
+            style={{ position: "absolute", inset: 0, zIndex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 12, background: "rgba(0,0,0,0.35)" }}
+            onPointerDown={(event) => {
+              createBackdropPressRef.current = event.target === event.currentTarget;
+            }}
+            onClick={(event) => {
+              const pressedBackdrop = createBackdropPressRef.current;
+              createBackdropPressRef.current = false;
+              if (pressedBackdrop && event.target === event.currentTarget) closeCreateDialog();
+            }}
+            onPointerCancel={() => {
+              createBackdropPressRef.current = false;
+            }}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === "Escape") closeCreateDialog();
+            }}
+          >
+            <form
+              className="motion-open-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label={t("directoryPicker.createDirectory")}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleCreateDirectory();
+              }}
+              style={{ ...panelSurfaceStyle, width: 400, maxWidth: "100%" }}
+            >
+              <div style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", color: "var(--text)", fontSize: 15, fontWeight: 700 }}>
+                {t("directoryPicker.createDirectory")}
+              </div>
+              <div style={{ padding: "12px 18px" }}>
+                <label htmlFor="new-directory-name" style={{ display: "block", marginBottom: 6, color: "var(--text-muted)", fontSize: 11 }}>
+                  {t("directoryPicker.directoryName")}
+                </label>
+                <input
+                  id="new-directory-name"
+                  value={directoryName}
+                  autoFocus
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={t("directoryPicker.directoryNamePlaceholder")}
+                  onChange={(event) => {
+                    setDirectoryName(event.target.value);
+                    setCreateError(null);
+                  }}
+                  disabled={creating}
+                  className="directory-picker-path"
+                  style={{ ...textInputStyle, width: "100%", boxSizing: "border-box" }}
+                />
+                {createError && <div style={{ marginTop: 7, color: "var(--danger)", fontSize: 11, lineHeight: 1.35 }}>{createError}</div>}
+                <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+                  <button
+                    className="directory-picker-action"
+                    type="submit"
+                    disabled={creating || !directoryName.trim()}
+                    style={{ ...primaryActionStyle, flex: 1, opacity: creating ? 0.65 : 1, cursor: creating || !directoryName.trim() ? "default" : "pointer" }}
+                  >
+                    {creating ? t("directoryPicker.creating") : t("directoryPicker.create")}
+                  </button>
+                  <button
+                    className="directory-picker-action"
+                    type="button"
+                    onClick={closeCreateDialog}
+                    disabled={creating}
+                    style={{ ...secondaryActionStyle, flex: 1, cursor: creating ? "default" : "pointer" }}
+                  >
+                    {t("i18n.cancel")}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        )}
       </div>
     </div>,
     portalTarget,

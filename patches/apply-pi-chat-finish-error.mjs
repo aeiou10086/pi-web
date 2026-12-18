@@ -1,73 +1,57 @@
-// Reapply from the staging checkout after installing dependencies. Preflight every
-// copy before touching any file; do not follow shared modules into another tree.
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { join, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// Port of local-reference's AgentSession exception, not a new shared retry rule.
+import { apply, errorBody, pin, replaceOnce, retry } from './pi-patch.mjs';
 
-const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
-const sdk = 'node_modules/@earendil-works/pi-coding-agent';
-const ai = 'node_modules/@earendil-works/pi-ai';
-const hash = text => createHash('sha256').update(text).digest('hex');
-const plans = [];
-function plan(pkg, file, before, after, edits) {
-  const path = join(root, pkg, file);
-  if (JSON.parse(readFileSync(join(root, pkg, 'package.json'))).version !== '0.87.1' ||
-      !realpathSync(path).startsWith(root + sep) || statSync(path).nlink !== 1) {
-    throw new Error(`Unreviewed version or shared path: ${path}`);
-  }
-  let text = readFileSync(path, 'utf8');
-  if (hash(text) === after) return;
-  if (hash(text) !== before) throw new Error(`Unreviewed source: ${path}`);
-  for (const [from, to] of edits) {
-    if (text.split(from).length !== 2) throw new Error(`Non-unique patch context: ${path}`);
-    text = text.replace(from, () => to);
-  }
-  if (hash(text) !== after) throw new Error(`Unexpected result for ${file}: ${hash(text)}`);
-  plans.push({ path, text });
-}
-
-// Some Chat gateways attach errors/refusals to the choice, rather than raising
-// a top-level SDK exception. Never mistake those for an unexplained interruption.
-const chatEdits = [
-  ['let hasFinishReason = false;', 'let hasFinishReason = false;\n            let choiceErrorHint;'],
-  ['                if (choice.finish_reason) {', `                if (choice.error != null || choice.delta?.refusal ||
-                    (choice.native_finish_reason && choice.native_finish_reason !== "error" && choice.finish_reason === "error")) {
-                    // Keep only a bounded machine code, not raw metadata or echoed request content.
+const native = pin('utils/openrouter-finish-reason.js', '22b107a975b0cf0694a065b3de6da067fa7c939b4104551084026d748c4f9360');
+const chat = {
+  file: 'api/openai-completions.js',
+  images: [['528d9347477e0362545abf35a84a59bb8f5e74d3627011564f77b67f28c12a1c', 'be62b377420fe8fec2fe30065ec492ff6ce2f78cc2a65faec0178596cee78da6']],
+  transform(text) {
+    text = replaceOnce(text, 'let hasFinishReason = false;', `let hasFinishReason = false;
+            let choiceErrorHint;`);
+    text = replaceOnce(text, '                if (choice.finish_reason) {', `                if (choice.error != null || choice.delta?.refusal ||
+                    (choice.native_finish_reason && choice.native_finish_reason !== "error")) {
                     const reason = choice.error?.code ?? choice.error?.type ??
                         (choice.delta?.refusal ? "refusal" : choice.native_finish_reason);
                     choiceErrorHint = /^[a-zA-Z0-9_.-]{1,64}$/.test(String(reason ?? "")) ? String(reason) : "upstream diagnostic";
                 }
-                if (choice.finish_reason) {`],
-  ['                throw new Error(output.errorMessage || "Provider returned an error stop reason");', `                if (output.rawStopReason === "error" && choiceErrorHint) {
+                if (choice.finish_reason) {`);
+    const fail = '                throw new Error(output.errorMessage || "Provider returned an error stop reason");';
+    return replaceOnce(text, fail, `                if (output.rawStopReason === "error" && choiceErrorHint) {
                     output.errorMessage += " (" + choiceErrorHint + ")";
                 }
-                throw new Error(output.errorMessage || "Provider returned an error stop reason");`],
-];
-const aiPackages = [ai, `${sdk}/${ai}`].filter(p => existsSync(join(root, p)));
-if (!aiPackages.length) throw new Error('No installed pi-ai found');
-for (const pkg of aiPackages) {
-  plan(pkg, 'dist/api/openai-completions.js', 'a2397cb3114a3d1a05993f6f19671ecbcc85540d8f8c59a233808c717df2682c', 'ae3112fffb423c75ca96855fb8095c9c37046834d6ec49941a8770a4f32a23f7', chatEdits);
-}
+${fail}`);
+  },
+};
 
-// AgentSession already knows how to omit a failed attempt, keep tool history,
-// back off, cancel and settle the original prompt. Do not send a second prompt.
-plan(sdk, 'dist/core/agent-session.js', '5ebfae51db5a900596145159428e7cb57d195af9d54a28f41d4ac8ff1bfd5729', 'cdf498767a8a88cb8028997572cd36087659ad39c77f11f1ace71c36685f644b', [
-  ['function estimateMessagesTokens(messages) {', `function isBareChatInterruption(message) {
+const session = {
+  file: 'core/agent-session.js',
+  images: [
+    [retry.sessionThrottle, retry.sessionThrottle],
+    ['a0468f1cd0ac56c235df4b88d57771c24b44f0088aca2b4c5c1ba7ec1a30496f', 'e9fca92fad97ce4b5e880c94fe067d4e08b2d78033dea201679fd2eb60df0a1d'],
+    ['e014ba17468185a357cad5a04fb5ce0a36e5d5c161be8c2768d5836103adb4d3', '00f561c0bf396ad3ae7d532a55b677f0602c04d00c3aab88940ec2f1ce1bc3f9'],
+  ],
+  transform(text) {
+    const anchor = 'function estimateMessagesTokens(messages) {';
+    text = replaceOnce(text, anchor, `function isBareChatInterruption(message) {
     return message.api === "openai-completions" && message.stopReason === "error" && message.rawStopReason === "error" &&
         message.errorMessage === "Provider finish_reason: error" && message.content.length > 0 &&
         message.content.every(block => block.type === "text" || block.type === "thinking");
 }
-function estimateMessagesTokens(messages) {`],
-  ['        return isRetryableAssistantError(message);', `        if (message.api === "openai-completions" && message.rawStopReason === "error" &&
-            message.errorMessage?.startsWith("Provider finish_reason: error")) {
+${anchor}`);
+    // 1.10.0's classifier now matches this text unconditionally. Keep the exact
+    // bare message and the SDK's decorated OpenRouter error.<native> out of it.
+    text = replaceOnce(text, '        return isRetryableAssistantError(message);', `        if (message.errorMessage === "Provider finish_reason: error" ||
+            (message.api === "openai-completions" && (message.rawStopReason === "error" || message.rawStopReason?.startsWith("error.")) &&
+                message.errorMessage?.startsWith("Provider finish_reason: error"))) {
             return this._retryAttempt === 0 && isBareChatInterruption(message);
         }
-        return isRetryableAssistantError(message);`],
-  ['        this._retryAttempt++;\n        if (this._retryAttempt > settings.maxRetries) {', `        const maxRetries = isBareChatInterruption(message) ? Math.min(1, settings.maxRetries) : settings.maxRetries;
+        return isRetryableAssistantError(message);`);
+    text = replaceOnce(text, `        this._retryAttempt++;
+        if (this._retryAttempt > settings.maxRetries) {`, `        const maxRetries = isBareChatInterruption(message) ? Math.min(1, settings.maxRetries) : settings.maxRetries;
         this._retryAttempt++;
-        if (this._retryAttempt > maxRetries) {`],
-  ['            maxAttempts: settings.maxRetries,', '            maxAttempts: maxRetries,'],
-]);
-for (const { path, text } of plans) writeFileSync(path, text);
-console.log(`Chat finish-error recovery verified; ${plans.length} file(s) updated.`);
+        if (this._retryAttempt > maxRetries) {`);
+    return replaceOnce(text, '            maxAttempts: settings.maxRetries,', '            maxAttempts: maxRetries,');
+  },
+};
+
+apply([chat, native, errorBody], [session]);

@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
+import { stripAnsi } from "@/lib/ansi";
 import { runNpx } from "@/lib/npx";
 import type { SkillSearchResult } from "@/lib/api-types";
 
 export const dynamic = "force-dynamic";
 
-const ANSI_RE = /\x1B\[[0-9;]*m/g;
 const DEFAULT_LIMIT = 50;
 const MIN_LIMIT = 1;
 const MAX_LIMIT = 50;
@@ -27,15 +27,21 @@ function parseLimit(value: unknown): number {
   return Math.min(MAX_LIMIT, Math.max(MIN_LIMIT, Math.floor(num)));
 }
 
+function compactInstalls(count: number, unit: number): string {
+  return (count / unit).toFixed(1).replace(/\.0$/, "");
+}
+
 function formatInstalls(count?: number): string {
   if (!count || count <= 0) return "";
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M installs`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}K installs`;
+  // The unit follows the rounding: 999,950 rounds to 1000K, which reads as 1M.
+  const thousands = compactInstalls(count, 1_000);
+  if (count >= 1_000_000 || thousands === "1000") return `${compactInstalls(count, 1_000_000)}M installs`;
+  if (count >= 1_000) return `${thousands}K installs`;
   return `${count} install${count === 1 ? "" : "s"}`;
 }
 
 function parseSearchOutput(raw: string): SkillSearchResult[] {
-  const clean = raw.replace(ANSI_RE, "");
+  const clean = stripAnsi(raw);
   const results: SkillSearchResult[] = [];
   const lines = clean.split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -100,7 +106,6 @@ export async function POST(req: Request) {
     } catch {
       const { stdout, stderr } = await runNpx(["skills", "find", query.trim()], {
         timeout: 20000,
-        env: { ...process.env, FORCE_COLOR: "0" },
       });
 
       const results = parseSearchOutput(stdout + stderr).slice(0, limit);

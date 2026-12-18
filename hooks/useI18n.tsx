@@ -3,7 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { getLocalePlugin, getSupportedLocales, resolveBrowserLocale } from "@/lib/i18n/registry";
 import { translateMessage } from "@/lib/i18n/format";
-import type { Locale, LocalePlugin, TranslationParams } from "@/lib/i18n/types";
+import type { Locale, LocalePlugin, Translate, TranslationParams } from "@/lib/i18n/types";
 
 const LOCALE_STORAGE_KEY = "pi-locale";
 const defaultLocale: Locale = "en";
@@ -11,7 +11,7 @@ const defaultLocale: Locale = "en";
 interface I18nContextValue {
   locale: Locale;
   setLocale: (locale: Locale) => void;
-  t: (key: string, params?: TranslationParams) => string;
+  t: Translate;
   supportedLocales: LocalePlugin[];
 }
 
@@ -27,7 +27,7 @@ function getMessages(): Record<string, Record<string, string>> {
 function readInitialLocale(): Locale {
   try {
     const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-    if (stored === "en" || stored === "zh-CN" || stored === "zh-TW") return stored;
+    if (stored === "en" || stored === "zh-CN" || stored === "zh-TW" || stored === "ko" || stored === "ru") return stored;
   } catch {
     // 隐私模式或存储不可用时继续使用浏览器语言。
   }

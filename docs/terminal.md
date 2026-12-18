@@ -1,7 +1,9 @@
 # Workspace Terminals
 
 The Explorer terminal action opens or focuses a terminal for its selected cwd
-in the right panel's existing tab bar. Each terminal tab keeps the cwd it was
+in the right panel's existing tab bar. The + in a terminal's header opens
+another shell in the same cwd, in a tab of its own labelled "name (2)",
+"name (3)" and so on. Each terminal tab keeps the cwd and number it was
 created with. Files still mount only their active viewer; terminal panels stay
 mounted behind inactive tabs, hidden panels, and session or project switches.
 
@@ -16,6 +18,22 @@ mounted behind inactive tabs, hidden panels, and session or project switches.
 - A new PTY gets a 120-second connection lease. Subscribing cancels expiry;
   the last subscriber leaving starts a new 120-second grace period. This also
   collects creations that never establish their initial connection.
+- When the grace period ends, a shell that is still running a program in the
+  foreground is kept, so a dev server or a build outlives a page that lost its
+  connection (a locked phone, a laptop that slept) or was closed. It is looked
+  at again every 120 seconds and expires at the first check that finds the
+  shell back at its prompt. The check reads the terminal's foreground process
+  group, which is the shell's own at a prompt: Linux reads field 8 (`tpgid`)
+  of `/proc/<pid>/stat`; macOS runs `ps -o tpgid=`. Windows has no check, so a
+  terminal there expires at the end of the grace period whatever runs in it.
+- Only a foreground program keeps a terminal. A background job (`npm run dev &`)
+  or a stopped one (Ctrl+Z) does not: it goes with its shell when the
+  grace period ends, as before. The shell's child processes are not counted because some
+  prompt themes keep a helper running beside an idle prompt (powerlevel10k's
+  gitstatusd, zsh-async workers), and such a shell would never expire.
+- A closed tab's terminal IDs were in that tab's `sessionStorage`, so no other
+  tab reattaches to its terminal; the program runs until it ends or Pi Web
+  stops.
 - Hiding a panel, switching tabs, and unmounting a component only disconnect
   clients. Explicitly terminating a tab waits for creation and in-flight input
   before deleting the PTY. Restart waits for termination before creating a new
@@ -33,6 +51,17 @@ only the missing suffix. The server keeps at most 128 KiB of UTF-16 code units;
 an older cursor triggers a terminal reset and bounded history replay. This is
 bounded output history, not a serialized full-screen terminal snapshot. Slow
 SSE consumers are disconnected once their response queue fills.
+
+The first output event of every connection is history: output from before the
+connection. It can hold questions that programs asked the terminal, such as
+vim's requests for the cursor position, the colours and the device attributes.
+xterm.js answers them again when it draws them, and the programs that asked
+have gone, so the browser sends nothing xterm.js emits while it draws that
+event. Otherwise the answers arrive at the shell prompt as typed text such as
+`0;276;0c`. Keys pressed in those few milliseconds are dropped too. The first
+connection to a shell the panel just created is the exception: no page has
+answered that output yet, and a shell such as fish 4.1+ waits at startup for
+the device attributes.
 
 Input and resizes are serialized. Pending adjacent input is batched so remote
 connections do not require one round trip per keystroke; large pastes are split

@@ -1,16 +1,16 @@
-import { registerShutdownStream } from "@/lib/agent-event-stream";
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
 import {
+  allowFileRoot,
   getAllowedFileRoots,
   isExistingFilePathAllowed,
   isFilePathAllowed,
 } from "@/lib/file-access";
+import { checkLinkedDirectoryApproval, withOutsideLinkTargets } from "@/lib/linked-directory";
 import {
   DOCX_PREVIEW_MAX_BYTES,
   IMAGE_PREVIEW_MAX_BYTES,
-  TEXT_PREVIEW_MAX_BYTES,
   documentPreviewKind,
   getAudioMime,
   getDocumentMime,
@@ -19,48 +19,42 @@ import {
   getVideoMime,
 } from "@/lib/file-types";
 import { resolveDirentIsDirectory } from "@/lib/file-dirent";
+import { getFileTreeHiddenReasons, isAlwaysHiddenEntry, isHiddenOutsideGit } from "@/lib/file-tree-visibility";
+import { remoteListDir, remoteStat, remoteTextPreview, RemoteIoError, resolveRemoteFile, type RemoteFsTarget } from "@/lib/remote-fs";
+import { isRemoteStoragePath, resolvesToRemoteStorage } from "@/lib/remote-storage";
 import { isFilePathReferencedBySession } from "@/lib/session-file-references";
-import { isApiRequestAllowed } from "@/lib/request-security";
+import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import {
   inspectUploadTargets,
   parseUploadConflictStrategy,
-  validateUploadFileNames,
+  prepareUploadDestination,
+  replaceFileContents,
+  validateUploadPaths,
 } from "@/lib/file-upload";
-import { parseFormDataWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
+import { parseFormDataWithinLimit, readBodyWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
+import { hasParentDirectorySegment } from "@/lib/path-security";
 import { readTextPreviewChunk } from "@/lib/text-preview";
-import { remoteListDir, remoteReadBounded, remoteStat, resolveRemoteFile } from "@/lib/remote-fs";
-
-const IGNORED_NAMES = new Set([
-  "node_modules", ".git", ".next", "dist", "build", "__pycache__",
-  ".turbo", ".cache", "coverage", ".pytest_cache", ".mypy_cache",
-  "target", "vendor", ".DS_Store", ".git",
-]);
-
-const IGNORED_SUFFIXES = [".pyc"];
+import { registerFileWatch } from "@/lib/file-watch-registry";
+import { FILE_WATCH_HEARTBEAT_MS } from "@/lib/file-version";
+import { registerShutdownStream } from "@/lib/agent-event-stream";
+import { pageStreamLabel, registerPageStream } from "@/lib/page-stream-registry";
+import { contentDisposition } from "@/lib/content-disposition";
+import { frameAncestorsDirective } from "@/lib/frame-ancestors";
+import { EXT_TO_LANGUAGE } from "@/lib/file-languages";
+import { errorMessage } from "@/lib/errors";
+import { createDirectory, deleteEntry, FileManageError, moveEntry, resolveManagedDirectory } from "@/lib/file-manage";
+import { MAX_TEXT_EDIT_REQUEST_BYTES, TextEditError } from "@/lib/text-edit";
+import { resolveEditableFile, writeEditedTextFile } from "@/lib/text-edit-write";
 
 const FILE_REQUEST_TYPES = ["list", "read", "download", "meta", "preview", "watch"] as const;
 type FileRequestType = typeof FILE_REQUEST_TYPES[number];
 const FILE_REQUEST_TYPE_SET = new Set<string>(FILE_REQUEST_TYPES);
-const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
+// One limit for a request's files together; a single file may use all of it.
 const MAX_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024;
 // Multipart boundaries and headers are not file bytes, but must be bounded too.
-const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_TOTAL_BYTES + 1024 * 1024;
-
-const EXT_TO_LANGUAGE: Record<string, string> = {
-  ts: "typescript", tsx: "typescript", js: "javascript", jsx: "javascript",
-  mjs: "javascript", cjs: "javascript", py: "python", rb: "ruby",
-  go: "go", rs: "rust", java: "java", kt: "kotlin", swift: "swift",
-  c: "c", cpp: "cpp", h: "c", hpp: "cpp", cs: "csharp",
-  html: "html", htm: "html", css: "css", scss: "css", less: "css",
-  json: "json", jsonl: "json", yaml: "yaml", yml: "yaml",
-  toml: "toml", xml: "xml", md: "markdown", mdx: "markdown",
-  sh: "bash", bash: "bash", zsh: "bash", fish: "bash",
-  sql: "sql", graphql: "graphql", gql: "graphql",
-  dockerfile: "dockerfile", tf: "hcl", hcl: "hcl",
-  env: "bash", gitignore: "bash", txt: "text",
-  pdf: "pdf", docx: "word",
-};
+// A folder adds a part per file for its path, so thousands of files need room.
+const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_TOTAL_BYTES + 16 * 1024 * 1024;
 
 function getLanguage(filePath: string): string {
   const base = path.basename(filePath).toLowerCase();
@@ -76,131 +70,148 @@ function parseFileRequestType(value: string): FileRequestType | null {
   return FILE_REQUEST_TYPE_SET.has(value) ? (value as FileRequestType) : null;
 }
 
-function textChunkFromBuffer(buffer: Buffer, fileSize: number, offset: number): { content: string; nextOffset: number; truncated: boolean } {
-  let end = Math.min(buffer.length, TEXT_PREVIEW_MAX_BYTES);
-  if (offset + end < fileSize && end > 0) {
-    let sequenceStart = end;
-    while (sequenceStart > end - 3 && sequenceStart > 0 && (buffer[sequenceStart] & 0xc0) === 0x80) {
-      sequenceStart -= 1;
-    }
-    const byte = buffer[sequenceStart] ?? 0;
-    let length = 1;
-    if ((byte & 0xe0) === 0xc0) length = 2;
-    else if ((byte & 0xf0) === 0xe0) length = 3;
-    else if ((byte & 0xf8) === 0xf0) length = 4;
-    if (length > end - sequenceStart) end = sequenceStart;
-  }
-  const nextOffset = offset + end;
-  return { content: buffer.toString("utf8", 0, end), nextOffset, truncated: nextOffset < fileSize };
-}
-
-/** Handles file GET requests for remote workspaces (Option B1: list/meta/text read). */
-async function handleRemoteFileGet(
-  resolved: { target: import("@/lib/remote-fs").RemoteFsTarget["target"]; remotePath: string },
-  filePath: string,
-  type: FileRequestType,
-  request: NextRequest,
-): Promise<NextResponse | Response> {
+async function remoteGet(request: NextRequest, filePath: string, type: FileRequestType, remote: RemoteFsTarget) {
+  const { target, remotePath } = remote;
   if (type === "list") {
-    const stat = await remoteStat(resolved.target, resolved.remotePath);
-    if (!stat?.isDirectory) {
-      return NextResponse.json({ error: "Not a directory" }, { status: 400 });
-    }
-    const remoteEntries = await remoteListDir(resolved.target, resolved.remotePath);
-    const entries = remoteEntries
-      .filter((entry) => !IGNORED_NAMES.has(entry.name) && !IGNORED_SUFFIXES.some((suffix) => entry.name.endsWith(suffix)))
-      .sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
+    const showHidden = request.nextUrl.searchParams.get("hidden") === "1";
+    const entries = (await remoteListDir(target, remotePath, request.signal))
+      .flatMap((entry) => {
+        if (isAlwaysHiddenEntry(entry.name)) return [];
+        if (!isHiddenOutsideGit(entry.name)) return [entry];
+        return showHidden ? [{ ...entry, hidden: "excluded" }] : [];
+      })
+      .sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name));
     return NextResponse.json({ entries, path: filePath });
   }
-
+  const mime = getImageMime(filePath) || getAudioMime(filePath) || getVideoMime(filePath) || getDocumentMime(filePath);
+  const language = getLanguage(filePath);
   if (type === "meta") {
-    const stat = await remoteStat(resolved.target, resolved.remotePath);
-    if (!stat?.isFile) {
-      return NextResponse.json({ error: "Not a file" }, { status: 400 });
-    }
-    const imageMime = getImageMime(filePath);
-    const audioMime = getAudioMime(filePath);
-    const videoMime = getVideoMime(filePath);
-    const documentMime = getDocumentMime(filePath);
-    return NextResponse.json({
-      size: stat.size,
-      language: getLanguage(filePath),
-      mime: imageMime || audioMime || videoMime || documentMime || "text/plain",
-      previewKind: documentPreviewKind(filePath),
-    });
+    const stat = await remoteStat(target, remotePath, request.signal);
+    if (!stat) throw new RemoteIoError(404, "Not found");
+    if (!stat.isFile) throw new RemoteIoError(400, "Not a file");
+    return NextResponse.json({ size: stat.size, language, mime: mime || "text/plain", previewKind: documentPreviewKind(filePath) });
   }
-
-  if (type === "read") {
-    const stat = await remoteStat(resolved.target, resolved.remotePath);
-    if (!stat?.isFile) {
-      return NextResponse.json({ error: "Not a file" }, { status: 400 });
-    }
-    // Binary preview (image/audio/video/document) is not supported remotely yet.
-    if (getImageMime(filePath) || getAudioMime(filePath) || getVideoMime(filePath) || getDocumentMime(filePath)) {
-      return NextResponse.json({ error: "远程二进制文件预览暂未支持" }, { status: 501 });
-    }
-    const rawOffset = request.nextUrl.searchParams.get("offset");
-    if (rawOffset !== null && !/^\d+$/.test(rawOffset)) {
-      return NextResponse.json({ error: "Invalid text preview offset" }, { status: 400 });
-    }
-    const offset = Number(rawOffset ?? 0);
-    if (!Number.isSafeInteger(offset) || offset > stat.size) {
-      return NextResponse.json({ error: "Invalid text preview offset" }, { status: 400 });
-    }
-    const buffer = await remoteReadBounded(
-      resolved.target,
-      resolved.remotePath,
-      offset,
-      Math.min(TEXT_PREVIEW_MAX_BYTES + 1, stat.size - offset),
-    );
-    const chunk = textChunkFromBuffer(buffer, stat.size, offset);
-    return NextResponse.json({ ...chunk, language: getLanguage(filePath), size: stat.size });
-  }
-
-  return NextResponse.json({ error: "远程文件操作暂未支持" }, { status: 501 });
+  if (type !== "read" || mime) throw new RemoteIoError(501, "Only remote directories and text files are supported");
+  const raw = request.nextUrl.searchParams.get("offset") ?? "0";
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new RemoteIoError(400, "Invalid text preview offset");
+  const chunk = await remoteTextPreview(remote, Number(raw), request.signal);
+  if (chunk.binary) throw new RemoteIoError(501, "Remote binary preview is not supported");
+  return NextResponse.json({ ...chunk, language });
 }
 
+// Uploads and the explorer's other writes check their folder the same way.
 async function getUploadDirectory(segments: string[]): Promise<
   { directory: string } | { response: NextResponse }
 > {
-  const directory = filePathFromApiSegments(segments);
-  const allowedRoots = await getAllowedFileRoots();
-  if (!isFilePathAllowed(directory, allowedRoots)) {
-    return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
-  }
-
-  let stat: fs.Stats;
   try {
-    stat = fs.statSync(directory);
-  } catch {
-    return { response: NextResponse.json({ error: "Upload directory not found" }, { status: 404 }) };
-  }
-  if (!stat.isDirectory()) {
-    return { response: NextResponse.json({ error: "Upload target is not a directory" }, { status: 400 }) };
-  }
-
-  // A browsable directory can be a symlink. Resolve both sides before writes
-  // so a symlink inside an allowed root cannot redirect uploads outside it.
-  const realDirectory = fs.realpathSync(directory);
-  const realRoots = new Set<string>();
-  for (const root of allowedRoots) {
-    try {
-      realRoots.add(fs.realpathSync(root));
-    } catch {
-      // Ignore stale session roots that no longer exist.
+    return { directory: resolveManagedDirectory(filePathFromApiSegments(segments), await getAllowedFileRoots()) };
+  } catch (error) {
+    if (error instanceof FileManageError) {
+      return { response: NextResponse.json({ error: error.message }, { status: error.status }) };
     }
+    throw error;
   }
-  if (!isFilePathAllowed(realDirectory, realRoots)) {
-    return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
-  }
-
-  return { directory: realDirectory };
 }
 
-function parseUploadFileNames(value: unknown): string[] | null {
+// A directory link whose target is outside the allowed roots is listed but not
+// browsable. Allowing it is the operator's explicit choice, the same one as
+// selecting that directory as a workspace, and lasts until the server restarts.
+async function allowLinkedDirectory(
+  request: NextRequest,
+  segments: string[],
+): Promise<NextResponse> {
+  if (!hasJsonContentType(request)) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+  const body = await request.json().catch(() => null) as { target?: unknown } | null;
+  if (typeof body?.target !== "string" || !body.target) {
+    return NextResponse.json({ error: "target must be the link target shown in the listing" }, { status: 400 });
+  }
+  const approval = checkLinkedDirectoryApproval(
+    filePathFromApiSegments(segments),
+    body.target,
+    await getAllowedFileRoots(),
+  );
+  if (!approval.ok) {
+    return NextResponse.json({ error: approval.error }, { status: approval.status });
+  }
+  if (isRemoteStoragePath(approval.target) || resolvesToRemoteStorage(approval.target)) {
+    return NextResponse.json({ error: "Access denied" }, { status: 403 });
+  }
+  if (!approval.alreadyAllowed) allowFileRoot(approval.target);
+  return NextResponse.json({ path: approval.target });
+}
+
+const MANAGE_TYPES = new Set(["mkdir", "move", "delete"]);
+
+// mkdir: the path is the parent folder, body { name }. move: the path is the
+// entry, body { destination, name } (a rename keeps its folder). delete: the
+// path is the entry. The explorer refreshes itself afterwards.
+async function manageEntry(request: NextRequest, segments: string[], type: string): Promise<NextResponse> {
+  if (!hasJsonContentType(request)) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+  const body = await request.json().catch(() => null) as { name?: unknown; destination?: unknown } | null;
+  const target = filePathFromApiSegments(segments);
+  const roots = await getAllowedFileRoots();
+  try {
+    if (type === "mkdir") {
+      return NextResponse.json({ path: await createDirectory(target, body?.name, roots) });
+    }
+    if (type === "move") {
+      if (typeof body?.destination !== "string" || !body.destination) {
+        return NextResponse.json({ error: "destination must be a folder path" }, { status: 400 });
+      }
+      return NextResponse.json({ path: await moveEntry(target, body.destination, body.name, roots) });
+    }
+    await deleteEntry(target, roots);
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    if (error instanceof FileManageError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
+  }
+}
+
+// The file viewer's save (ADR 0009): the path is an existing file, the body
+// { text, base } its new text and the hash of the bytes the editor started from.
+async function writeTextFile(request: NextRequest, segments: string[]): Promise<NextResponse> {
+  if (!hasJsonContentType(request)) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+  let body: { text?: unknown; base?: unknown } | null;
+  try {
+    const bytes = await readBodyWithinLimit(request, MAX_TEXT_EDIT_REQUEST_BYTES);
+    body = JSON.parse(new TextDecoder().decode(bytes)) as { text?: unknown; base?: unknown } | null;
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return NextResponse.json({ error: "File too large to edit here" }, { status: 413 });
+    }
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  try {
+    const result = await writeEditedTextFile(
+      filePathFromApiSegments(segments),
+      body?.text,
+      body?.base,
+      await getAllowedFileRoots(),
+    );
+    return NextResponse.json(result);
+  } catch (error) {
+    if (error instanceof FileManageError || error instanceof TextEditError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
+  }
+}
+
+function remoteUpload(directory: string, paths: string[]): boolean {
+  // An upload to a local ancestor can name a whole tree of descendants.
+  return paths.some((name) => isRemoteStoragePath(path.join(directory, name)));
+}
+
+function parseUploadPaths(value: unknown): string[] | null {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return null;
   return value;
 }
@@ -215,22 +226,32 @@ export async function POST(
 
   try {
     const { path: segments } = await params;
+    if (request.nextUrl.searchParams.has("remote") || isRemoteStoragePath(filePathFromApiSegments(segments))) {
+      return NextResponse.json({ error: "Remote files are read-only" }, { status: 403 });
+    }
+    const type = request.nextUrl.searchParams.get("type") ?? "upload";
+    if (type === "allow-link") return await allowLinkedDirectory(request, segments);
+    if (MANAGE_TYPES.has(type)) return await manageEntry(request, segments, type);
+    if (type === "write") return await writeTextFile(request, segments);
+
     const uploadDirectory = await getUploadDirectory(segments);
     if ("response" in uploadDirectory) return uploadDirectory.response;
     const { directory } = uploadDirectory;
-    const type = request.nextUrl.searchParams.get("type") ?? "upload";
 
+    // Each file's path is relative to the upload folder: its name, or
+    // `folder/sub/name` for a file of an uploaded folder.
     if (type === "upload-check") {
-      const body = await request.json().catch(() => null) as { fileNames?: unknown } | null;
-      const fileNames = parseUploadFileNames(body?.fileNames);
-      if (!fileNames) {
-        return NextResponse.json({ error: "fileNames must be an array of strings" }, { status: 400 });
+      const body = await request.json().catch(() => null) as { paths?: unknown } | null;
+      const uploadPaths = parseUploadPaths(body?.paths);
+      if (!uploadPaths) {
+        return NextResponse.json({ error: "paths must be an array of strings" }, { status: 400 });
       }
-      const validationError = validateUploadFileNames(fileNames);
+      const validationError = validateUploadPaths(uploadPaths);
       if (validationError) {
         return NextResponse.json({ error: validationError }, { status: 400 });
       }
-      return NextResponse.json(inspectUploadTargets(directory, fileNames));
+      if (remoteUpload(directory, uploadPaths)) return NextResponse.json({ error: "Access denied" }, { status: 403 });
+      return NextResponse.json(inspectUploadTargets(directory, uploadPaths));
     }
 
     if (type !== "upload") {
@@ -252,19 +273,22 @@ export async function POST(
       throw error;
     }
     const files = formData.getAll("files").filter((entry): entry is File => typeof entry !== "string");
-    if (files.some((file) => file.size > MAX_UPLOAD_FILE_BYTES)) {
-      return NextResponse.json({ error: "Each upload must be 25MB or smaller" }, { status: 413 });
-    }
     if (files.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_TOTAL_BYTES) {
       return NextResponse.json({ error: "Uploads must total 100MB or less" }, { status: 413 });
     }
-    const fileNames = files.map((file) => file.name);
-    const validationError = validateUploadFileNames(fileNames);
+    // A `paths` entry beside each file; without them, each file's own name.
+    const pathEntries = formData.getAll("paths");
+    if (pathEntries.length > 0 && (pathEntries.length !== files.length || pathEntries.some((entry) => typeof entry !== "string"))) {
+      return NextResponse.json({ error: "paths must name each file" }, { status: 400 });
+    }
+    const uploadPaths = pathEntries.length > 0 ? pathEntries as string[] : files.map((file) => file.name);
+    const validationError = validateUploadPaths(uploadPaths);
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 });
     }
 
-    const inspection = inspectUploadTargets(directory, fileNames);
+    if (remoteUpload(directory, uploadPaths)) return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    const inspection = inspectUploadTargets(directory, uploadPaths);
     if (strategy === "error" && inspection.conflicts.length > 0) {
       return NextResponse.json({
         error: "One or more files already exist",
@@ -278,15 +302,27 @@ export async function POST(
     const uploaded: string[] = [];
     const skipped: string[] = [];
     const errors: Array<{ name: string; error: string }> = [];
+    // Files this upload wrote, by device and inode: on a case-insensitive disk
+    // `a.txt` and `A.txt` are one file, and the second never replaces the first.
+    const written = new Set<string>();
+    // A name gone since the check has no key: it is written again, as before.
+    const fileKey = (target: string): string | undefined => {
+      try {
+        const stat = fs.lstatSync(target);
+        return `${stat.dev}:${stat.ino}`;
+      } catch {
+        return undefined;
+      }
+    };
 
-    for (const file of files) {
-      const destination = path.join(directory, file.name);
-      if (conflictSet.has(file.name) && strategy === "skip") {
-        skipped.push(file.name);
+    for (const [index, file] of files.entries()) {
+      const uploadPath = uploadPaths[index];
+      if (conflictSet.has(uploadPath) && strategy === "skip") {
+        skipped.push(uploadPath);
         continue;
       }
-      if (conflictSet.has(file.name) && nonReplaceableSet.has(file.name)) {
-        errors.push({ name: file.name, error: "Cannot replace a directory or symbolic link" });
+      if (conflictSet.has(uploadPath) && nonReplaceableSet.has(uploadPath)) {
+        errors.push({ name: uploadPath, error: "Cannot replace a directory or symbolic link" });
         continue;
       }
 
@@ -294,24 +330,33 @@ export async function POST(
       try {
         bytes = Buffer.from(await file.arrayBuffer());
       } catch (error) {
-        errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
+        errors.push({ name: uploadPath, error: errorMessage(error) });
         continue;
       }
 
-      if (conflictSet.has(file.name)) {
-        try {
-          fs.unlinkSync(destination);
-        } catch (error) {
-          errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
-          continue;
-        }
-      }
-
       try {
-        fs.writeFileSync(destination, bytes, { flag: "wx" });
-        uploaded.push(file.name);
+        const destination = prepareUploadDestination(directory, uploadPath);
+        // Async writes: a 100MB file written synchronously would stall every
+        // stream and request this process serves until the disk catches up.
+        // `wx` refuses whatever appeared there since, a link included.
+        if (conflictSet.has(uploadPath)) {
+          const key = fileKey(destination);
+          if (key && written.has(key)) {
+            throw Object.assign(new Error("Already exists"), { code: "EEXIST" });
+          }
+          await replaceFileContents(destination, bytes);
+        } else {
+          await fs.promises.writeFile(destination, bytes, { flag: "wx" });
+        }
+        const key = fileKey(destination);
+        if (key) written.add(key);
+        uploaded.push(uploadPath);
       } catch (error) {
-        errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
+        // Something took the name since the check, or another file of this
+        // upload did on a case-insensitive disk (`A/x` and `a/x`): said
+        // without the errno text, which carries the server's absolute path.
+        const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
+        errors.push({ name: uploadPath, error: exists ? "Already exists" : errorMessage(error) });
       }
     }
 
@@ -320,7 +365,7 @@ export async function POST(
       { status: errors.length > 0 ? 207 : 200 },
     );
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
 
@@ -334,6 +379,8 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
         if (closed) return;
         try {
           controller.enqueue(new Uint8Array(chunk));
+          // A client slower than the disk must not make the whole file pile up in memory.
+          if ((controller.desiredSize ?? 1) <= 0) fileStream.pause();
         } catch {
           closed = true;
           fileStream.destroy();
@@ -358,6 +405,9 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
         }
       });
     },
+    pull() {
+      if (!closed) fileStream.resume();
+    },
     cancel() {
       closed = true;
       fileStream.destroy();
@@ -365,25 +415,14 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
   });
 }
 
-function encodeHeaderValue(value: string): string {
-  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) =>
-    `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
-  );
-}
-
-function getContentDisposition(filePath: string, asDownload = false): string {
-  const disposition = asDownload ? "attachment" : "inline";
-  const fileName = path.basename(filePath);
-  const fallback = fileName.replace(/[^\x20-\x7E]|["\\;\r\n]/g, "_") || "download";
-  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encodeHeaderValue(fileName)}`;
-}
-
 function streamFile(filePath: string, stat: fs.Stats, contentType: string, rangeHeader: string | null, asDownload = false): Response {
   const headers: Record<string, string> = {
     "Content-Type": contentType,
-    "Cache-Control": "no-cache",
+    // no-transform: Next gzips compressible route responses (SVG among them), a 206 included,
+    // which turns a byte range into the range of a different body; file bytes go out as stored.
+    "Cache-Control": "no-cache, no-transform",
     "Accept-Ranges": "bytes",
-    "Content-Disposition": getContentDisposition(filePath, asDownload),
+    "Content-Disposition": contentDisposition(asDownload ? "attachment" : "inline", path.basename(filePath), "download"),
     "X-Content-Type-Options": "nosniff",
   };
   // SVG is the only preview type a browser executes as a document. A
@@ -393,7 +432,7 @@ function streamFile(filePath: string, stat: fs.Stats, contentType: string, range
   // <img> preview embedding ignores them.
   if (contentType === "image/svg+xml") {
     headers["Content-Security-Policy"] =
-      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+      `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`;
     headers["Referrer-Policy"] = "no-referrer";
   }
 
@@ -407,7 +446,7 @@ function streamFile(filePath: string, stat: fs.Stats, contentType: string, range
   }
 
   const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
-  if (!match) {
+  if (!match || (!match[1] && !match[2])) {
     return new Response(null, {
       status: 416,
       headers: {
@@ -505,6 +544,15 @@ ${bodyHtml}
 </html>`;
 }
 
+function isEditableFile(filePath: string, allowedRoots: Set<string>): boolean {
+  try {
+    resolveEditableFile(filePath, allowedRoots);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ path: string[] }> }
@@ -512,19 +560,26 @@ export async function GET(
   try {
     const { path: segments } = await params;
     const filePath = filePathFromApiSegments(segments);
+    // Authorization collapses `..` lexically, but the filesystem applies it
+    // after following links, so `link/../x` names a file beside the link's
+    // target, outside the roots. URL parsing already drops real `..` segments;
+    // only an encoded slash inside a segment still carries one here. The
+    // existing-path check refuses them too, but a file referenced by the
+    // session skips that check.
+    if (hasParentDirectorySegment(filePath)) {
+      return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
     const rawType = request.nextUrl.searchParams.get("type") ?? "list";
     const type = parseFileRequestType(rawType);
     if (!type) {
       return NextResponse.json({ error: "Invalid file request type" }, { status: 400 });
     }
-
-    // Remote workspaces route file reads through SSH instead of the local fs.
-    const remoteFile = await resolveRemoteFile(filePath);
-    if (remoteFile) {
-      return handleRemoteFileGet(remoteFile, filePath, type, request);
-    }
-
     const sessionId = request.nextUrl.searchParams.get("sessionId");
+    const remote = await resolveRemoteFile(filePath, sessionId);
+    if (remote) return await remoteGet(request, filePath, type, remote);
+    // A client hint can only narrow access. URL normalization may already
+    // have removed path segments before this handler sees them.
+    if (request.nextUrl.searchParams.has("remote")) throw new RemoteIoError();
 
     const allowedRoots = await getAllowedFileRoots();
     const allowedByRoot = isFilePathAllowed(filePath, allowedRoots);
@@ -532,7 +587,7 @@ export async function GET(
       !allowedByRoot &&
       type !== "list" &&
       await isFilePathReferencedBySession(filePath, sessionId);
-    if (!allowedByRoot && !allowedBySessionReference) {
+    if ((!allowedByRoot && !allowedBySessionReference) || resolvesToRemoteStorage(filePath)) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 
@@ -586,7 +641,12 @@ export async function GET(
       }
       const chunk = readTextPreviewChunk(filePath, stat.size, offset);
       const language = getLanguage(filePath);
-      return NextResponse.json({ ...chunk, language, size: stat.size });
+      // Editing goes through the explorer's write checks: a file only a
+      // session referenced, a link, or one inside .git is shown but not edited.
+      if (chunk.edit?.editable && !isEditableFile(filePath, allowedRoots)) {
+        chunk.edit = { editable: false, reason: "access" };
+      }
+      return NextResponse.json({ ...chunk, language, size: stat.size, mtime: stat.mtime.toISOString() });
     }
 
     if (type === "download") {
@@ -607,6 +667,8 @@ export async function GET(
       const documentMime = getDocumentMime(filePath);
       return NextResponse.json({
         size: stat.size,
+        // The watch's `change` events carry the same pair (lib/file-version.ts).
+        mtime: stat.mtime.toISOString(),
         language: getLanguage(filePath),
         mime: imageMime || audioMime || videoMime || documentMime || "text/plain",
         previewKind: documentPreviewKind(filePath),
@@ -637,7 +699,7 @@ export async function GET(
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-cache",
-          "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+          "Content-Security-Policy": `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`,
           "Referrer-Policy": "no-referrer",
           "X-Content-Type-Options": "nosniff",
         },
@@ -649,30 +711,37 @@ export async function GET(
         return NextResponse.json({ error: "Not a file" }, { status: 400 });
       }
       let watcher: fs.FSWatcher | null = null;
+      // The debug panel's count of open watches; released when the watcher fails or the client cancels.
+      let releaseWatch: (() => void) | null = null;
       let lastMtimeMs = stat?.mtimeMs ?? 0;
       let lastCtimeMs = stat?.ctimeMs ?? 0;
       let lastIno = stat?.ino ?? 0;
       let lastSize = stat?.size ?? 0;
       let lastExists = stat !== undefined;
-      let unregister: (() => void) | undefined;
-      const stopWatching = () => {
-        unregister?.();
-        request.signal.removeEventListener("abort", stopWatching);
-        try { watcher?.close(); } catch { /* already closed */ }
-        watcher = null;
-      };
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      let cancelWatch: () => void;
       const stream = new ReadableStream({
         start(controller) {
-          unregister = registerShutdownStream(() => {
+          const stopWatching = () => {
+            unregister();
+            request.signal.removeEventListener("abort", close);
+            clearInterval(heartbeat);
+            try { watcher?.close(); } catch { /* already closed */ }
+            watcher = null;
+            releaseWatch?.();
+            releaseWatch = null;
+          };
+          cancelWatch = stopWatching;
+          const close = () => {
+            stopWatching();
+            try { controller.close(); } catch { /* already closed */ }
+          };
+          const unregister = registerShutdownStream(() => {
             stopWatching();
             controller.error(new Error("pi-web server shutting down"));
           });
-          if (request.signal.aborted) {
-            stopWatching();
-            controller.close();
-            return;
-          }
-          request.signal.addEventListener("abort", stopWatching, { once: true });
+          if (request.signal.aborted) return close();
+          request.signal.addEventListener("abort", close, { once: true });
           const send = (eventName: string, data: Record<string, unknown>) => {
             const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
             try {
@@ -711,20 +780,24 @@ export async function GET(
                 send("change", { mtime: new Date().toISOString(), size: 0 });
               }
             });
-            watcher.on("error", () => {
-              stopWatching();
-              try { controller.close(); } catch { /* ignore */ }
-            });
+            watcher.on("error", close);
+            // Counted, and listed under the page that opened it (`?holder=`).
+            const releaseCount = registerFileWatch();
+            const releasePage = registerPageStream(pageStreamLabel("file-watch", request));
+            releaseWatch = () => {
+              releaseCount();
+              releasePage();
+            };
+            heartbeat = setInterval(() => send("ping", {}), FILE_WATCH_HEARTBEAT_MS);
             // The client snapshots only after this event, so emit it after the
             // watcher exists to avoid dropping changes between those steps.
             send("connected", { filePath });
           } catch {
-            stopWatching();
             send("error", { message: "Failed to watch file" });
-            controller.close();
+            close();
           }
         },
-        cancel: stopWatching,
+        cancel() { cancelWatch(); },
       });
       return new Response(stream, {
         headers: {
@@ -741,16 +814,22 @@ export async function GET(
       return NextResponse.json({ error: "Not a directory" }, { status: 400 });
     }
 
+    // `hidden=1` (the explorer's "show hidden" switch) also lists what Git
+    // ignores and what the name list hides, marked with the reason; `.git`
+    // and `.DS_Store` stay out either way.
+    const showHidden = request.nextUrl.searchParams.get("hidden") === "1";
     // Avoid per-entry stat calls for normal files and directories. Symlinks and
     // filesystems without directory type information use the stat fallback.
     const dirents = fs.readdirSync(filePath, { withFileTypes: true });
+    const hiddenReason = await getFileTreeHiddenReasons(filePath, dirents.map((d) => d.name));
     const entries = dirents
-      .filter((d) => !IGNORED_NAMES.has(d.name) && !IGNORED_SUFFIXES.some((s) => d.name.endsWith(s)))
       .flatMap((d) => {
+        const hidden = hiddenReason(d.name);
+        if (hidden === "always" || (hidden && !showHidden)) return [];
         const isDir = resolveDirentIsDirectory(d, path.join(filePath, d.name));
-        return isDir === null
-          ? []
-          : [{ name: d.name, isDir, size: 0, modified: "" }];
+        if (isDir === null) return [];
+        const entry = { name: d.name, isDir, size: 0, modified: "" };
+        return [hidden ? { ...entry, hidden } : entry];
       })
       .sort((a, b) => {
         // Dirs first, then files, both alphabetically
@@ -758,8 +837,14 @@ export async function GET(
         return a.name.localeCompare(b.name);
       });
 
-    return NextResponse.json({ entries, path: filePath });
+    return NextResponse.json({
+      entries: withOutsideLinkTargets(filePath, entries, dirents, allowedRoots),
+      path: filePath,
+    });
   } catch (error) {
+    if (error instanceof RemoteIoError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }

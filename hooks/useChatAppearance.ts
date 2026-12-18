@@ -10,6 +10,7 @@ export const CHAT_CONTENT_FONT_SIZE_DEFAULT = 14;
 export const CHAT_CONTENT_FONT_SIZE_MIN = 12;
 export const CHAT_CONTENT_FONT_SIZE_MAX = 24;
 export const CHAT_CONTENT_FONT_SIZE_STORAGE_KEY = "pi-chat-content-font-size";
+export const TERMINAL_FONT_SIZE_DEFAULT = 13;
 
 interface ChatAppearance {
   width: number;
@@ -33,6 +34,14 @@ export function clampChatContentFontSize(value: unknown): number {
   const size = Number(value ?? CHAT_CONTENT_FONT_SIZE_DEFAULT);
   if (!Number.isFinite(size)) return CHAT_CONTENT_FONT_SIZE_DEFAULT;
   return Math.max(CHAT_CONTENT_FONT_SIZE_MIN, Math.min(CHAT_CONTENT_FONT_SIZE_MAX, Math.round(size)));
+}
+
+/**
+ * The terminal follows the chat font size as code blocks do: the same step, from its own 13px at
+ * the chat default (14px chat is a 13px terminal, 18px chat a 17px one).
+ */
+export function terminalFontSize(chatFontSize: unknown): number {
+  return clampChatContentFontSize(chatFontSize) - CHAT_CONTENT_FONT_SIZE_DEFAULT + TERMINAL_FONT_SIZE_DEFAULT;
 }
 
 function readStoredPreference(key: string): string | null {
@@ -61,7 +70,8 @@ function getSnapshot(): ChatAppearance {
   return appearance;
 }
 
-function subscribe(listener: () => void): () => void {
+/** Also used by the transcript's skipped rows: a new font size leaves them sized for the old one. */
+export function subscribeChatAppearance(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
@@ -85,6 +95,6 @@ const setWidth = (value: number) => setPreference("width", value);
 const setFontSize = (value: number) => setPreference("fontSize", value);
 
 export function useChatAppearance() {
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot, () => DEFAULT_APPEARANCE);
+  const snapshot = useSyncExternalStore(subscribeChatAppearance, getSnapshot, () => DEFAULT_APPEARANCE);
   return { ...snapshot, setWidth, setFontSize };
 }

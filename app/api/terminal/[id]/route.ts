@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { getTerminalCwd, killTerminal, renewTerminalLease, resizeTerminal, writeTerminal } from "@/lib/terminal-manager";
+import { getTerminalCwd, isRemoteTerminal, killTerminal, renewTerminalLease, resizeTerminal, writeTerminal } from "@/lib/terminal-manager";
+import { errorMessage } from "@/lib/errors";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -8,7 +9,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const { id } = await params;
   const cwd = getTerminalCwd(id);
   return cwd
-    ? NextResponse.json({ id, cwd })
+    ? NextResponse.json({ id, cwd, ...(isRemoteTerminal(id) ? { remote: true } : {}) })
     : NextResponse.json({ error: "Terminal expired or closed" }, { status: 404 });
 }
 
@@ -29,14 +30,14 @@ export async function POST(
     }
     if (body.type === "resize" && Number.isInteger(body.cols) && Number.isInteger(body.rows)
       && (body.cols as number) >= 2 && (body.cols as number) <= 1000
-      && (body.rows as number) >= 2 && (body.rows as number) <= 1000) {
-      return resizeTerminal(id, body.cols as number, body.rows as number)
+      && (body.rows as number) >= 1 && (body.rows as number) <= 1000) {
+      return resizeTerminal(id, body.cols as number, Math.max(2, body.rows as number))
         ? NextResponse.json({ success: true })
         : NextResponse.json({ error: "Terminal not found" }, { status: 404 });
     }
     return NextResponse.json({ error: "Invalid terminal command" }, { status: 400 });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
 

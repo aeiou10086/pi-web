@@ -1,109 +1,11 @@
-import * as Lark from "@larksuiteoapi/node-sdk";
-import { loadFeishuAppConfig } from "./feishu-config";
 import { sendFeishuTextChunked } from "./feishu-client";
-import {
-  findFeishuSessionByNumber,
-  listFeishuSessions,
-  setFeishuChatId,
-  type FeishuSessionSummary,
-} from "./feishu-state";
-import { getRpcSession, startRpcSession } from "./rpc-manager";
-import { listSessionSummaries, resolveSessionPath } from "./session-reader";
-
-/**
- * Feishu inbound message bridge (WebSocket 长连接 mode).
- *
- * The operator talks to the bot in a private (p2p) chat. Every message must
- * either name a session by its stable number or be one of the English
- * commands; anything else is rejected instead of being forwarded, so a stray
- * message can never land in the wrong session.
- *
- *   - `3 <text>` / `3，<text>` / `3,<text>` -> forward to session #3
- *   - `3`                                   -> show session #3
- *   - `list`                                -> recent 10 sessions
- *   - `all`                                 -> every registered session
- *   - `help` / `?`                          -> command reference
- *   - anything else                         -> rejected with a format hint
- *
- * App credentials live in `<agentDir>/feishu-app.json`.
- */
-
-const RECENT_LIST_LIMIT = 10;
+import { type FeishuAppConfig, isCurrentFeishuConfig, loadFeishuAppConfig } from "./feishu-config";
+import { claimFeishuMessage, listFeishuSessions } from "./feishu-state";
+import { listSessionSummaries, readSessionHeader, resolveSessionPath } from "./session-reader";
 
 interface FeishuReceiveEvent {
   sender?: { sender_type?: string };
-  message?: { chat_id?: string; message_type?: string; content?: string };
-}
-
-declare global {
-  var __piWebFeishuInboundStarted: boolean | undefined;
-}
-
-function extractText(content: string): string | null {
-  try {
-    const parsed = JSON.parse(content) as { text?: unknown };
-    if (typeof parsed.text !== "string") return null;
-    const text = parsed.text
-      .replace(/@_user_\d+/g, "")
-      .replace(/@_all/g, "")
-      .replace(/@_everyone/g, "")
-      .trim();
-    return text || null;
-  } catch {
-    return null;
-  }
-}
-
-async function forwardMessageToSession(sessionId: string, text: string): Promise<void> {
-  const existing = getRpcSession(sessionId);
-  if (existing?.isAlive()) {
-    await existing.send({ type: "prompt", message: text });
-    return;
-  }
-  const filePath = await resolveSessionPath(sessionId);
-  if (!filePath) throw new Error(`会话不存在: ${sessionId}`);
-  const { session } = await startRpcSession(sessionId, filePath, undefined);
-  await session.send({ type: "prompt", message: text });
-}
-
-function formatSessionList(sessions: FeishuSessionSummary[]): string {
-  if (sessions.length === 0) return "暂无已完成的会话（先在 pi-web 里跑完一个任务）";
-  const lines = sessions.map((s) => `#${s.number} ${s.name}`);
-  return `可回复的会话（用「编号 内容」发送，如「${sessions[0].number} 继续」）：\n${lines.join("\n")}\n\n发 all 看全部，发 help 看命令`;
-}
-
-/** Current session titles, keyed by session id (best-effort). */
-async function liveNames(): Promise<Map<string, string>> {
-  const names = new Map<string, string>();
-  try {
-    for (const session of await listSessionSummaries()) {
-      if (session.name) names.set(session.id, session.name);
-    }
-  } catch {
-    // Best-effort: fall back to the name cached at registration time.
-  }
-  return names;
-}
-
-function nameOf(names: Map<string, string>, session: FeishuSessionSummary): string {
-  return names.get(session.sessionId) ?? session.name;
-}
-
-function renderSessionList(sessions: FeishuSessionSummary[], names: Map<string, string>): string {
-  if (sessions.length === 0) return "暂无已完成的会话（先在 pi-web 里跑完一个任务）";
-  const lines = sessions.map((s) => `#${s.number} ${nameOf(names, s)}`);
-  return `可回复的会话（用「编号 内容」发送，如「${sessions[0].number} 继续」）：\n${lines.join("\n")}\n\n发 all 看全部，发 help 看命令`;
-}
-
-function findByNumber(number: number): FeishuSessionSummary | undefined {
-  const sessionId = findFeishuSessionByNumber(number);
-  if (!sessionId) return undefined;
-  return listFeishuSessions().find((s) => s.sessionId === sessionId);
-}
-
-async function acknowledge(chatId: string, target: FeishuSessionSummary): Promise<void> {
-  const names = await liveNames();
-  await sendFeishuTextChunked(chatId, `✅ 已转发到 #${target.number} ${nameOf(names, target)}`);
+  message?: { message_id?: string; chat_id?: string; chat_type?: string; message_type?: string; content?: string };
 }
 
 const HELP_TEXT = [
@@ -115,108 +17,107 @@ const HELP_TEXT = [
   "help / ?       本说明",
 ].join("\n");
 
-const FORMAT_HINT = [
-  "⚠️ 请带上会话编号，例如「3 继续做X」。",
-  "发 list 看有哪些会话，发 help 看全部命令。",
-].join("\n");
+const FORMAT_HINT = "⚠️ 请带上会话编号，例如「3 继续做X」。\n发 list 看有哪些会话，发 help 看全部命令。";
 
-async function handleText(chatId: string, text: string): Promise<void> {
-  const trimmed = text.trim();
-
-  if (/^list$/i.test(trimmed)) {
-    await sendFeishuTextChunked(chatId, renderSessionList(listFeishuSessions(RECENT_LIST_LIMIT), await liveNames()));
-    return;
-  }
-  if (/^all$/i.test(trimmed)) {
-    await sendFeishuTextChunked(chatId, renderSessionList(listFeishuSessions(), await liveNames()));
-    return;
-  }
-  if (/^(help|\?)$/i.test(trimmed)) {
-    await sendFeishuTextChunked(chatId, HELP_TEXT);
-    return;
-  }
-
-  // "<number> <text>" with a space or a Chinese/English comma separator.
-  const withContent = /^(\d{1,3})[\s，,]+([\s\S]+)$/.exec(trimmed);
-  if (withContent) {
-    const number = parseInt(withContent[1], 10);
-    const content = withContent[2].trim();
-    const target = findByNumber(number);
-    if (!target) {
-      await sendFeishuTextChunked(chatId, `没有 #${number} 号会话（发 list 看看有哪些）`);
-      return;
-    }
-    if (!content) return;
-    await forwardMessageToSession(target.sessionId, content);
-    await acknowledge(chatId, target);
-    return;
-  }
-
-  // A bare number: show what that session is, without sending anything.
-  const numberOnly = /^(\d{1,3})$/.exec(trimmed);
-  if (numberOnly) {
-    const target = findByNumber(parseInt(numberOnly[1], 10));
-    if (!target) {
-      await sendFeishuTextChunked(chatId, `没有 #${numberOnly[1]} 号会话（发 list 看看有哪些）`);
-      return;
-    }
-    const names = await liveNames();
-    await sendFeishuTextChunked(chatId, `#${target.number} ${nameOf(names, target)}\n要发内容请用「${target.number} 你的指令」`);
-    return;
-  }
-
-  // Anything else is rejected: never forward an unaddressed message.
-  await sendFeishuTextChunked(chatId, FORMAT_HINT);
-}
-
-async function handleMessageEvent(data: FeishuReceiveEvent): Promise<void> {
-  // Only human messages; ignore the bot's own and other apps'.
-  const senderType = data.sender?.sender_type;
-  if (senderType === "app" || senderType === "bot") return;
-  // Only text messages; ignore images/files/etc.
-  if (data.message?.message_type && data.message.message_type !== "text") return;
-
-  const chatId = data.message?.chat_id;
-  const content = data.message?.content;
-  const text = content ? extractText(content) : null;
-  if (!chatId || !text) return;
-
-  // Remember where to send completion notifications.
-  setFeishuChatId(chatId);
-
+function extractText(config: FeishuAppConfig, data: FeishuReceiveEvent) {
+  const message = data?.message;
+  if (data?.sender?.sender_type !== "user" || message?.chat_type !== "p2p" || message.chat_id !== config.chatId
+    || message.message_type !== "text" || typeof message.content !== "string"
+    || typeof message.message_id !== "string" || !message.message_id.trim()) return null;
   try {
-    await handleText(chatId, text);
-  } catch (error) {
-    console.error("[pi-web] 飞书消息处理失败:", error instanceof Error ? error.message : error);
-    await sendFeishuTextChunked(chatId, `❌ 处理失败：${error instanceof Error ? error.message : String(error)}`).catch(() => {});
+    const text = JSON.parse(message.content)?.text;
+    // Do not strip mentions or arbitrary prefixes: that can turn a stray message into a command.
+    if (typeof text === "string" && text.trim()) return { messageId: message.message_id, text: text.trim() };
+  } catch {
+    // Not a text payload.
   }
+  return null;
 }
 
-/** Starts the Feishu inbound bridge once per process. */
-export function startFeishuInbound(): void {
-  if (globalThis.__piWebFeishuInboundStarted) return;
-  globalThis.__piWebFeishuInboundStarted = true;
+async function liveNames(): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  try {
+    for (const session of await listSessionSummaries()) {
+      if (session.name) names.set(session.id, session.name);
+    }
+  } catch {
+    // Fall back to the title saved at completion.
+  }
+  return names;
+}
 
-  const config = loadFeishuAppConfig();
-  if (!config) {
-    console.error("[pi-web] 未找到 feishu-app.json，跳过飞书消息接收");
-    return;
+async function forward(config: FeishuAppConfig, number: number, sessionId: string, message: string): Promise<void> {
+  const { getRpcSession, startRpcSession } = await import("./rpc-manager");
+  let session = getRpcSession(sessionId);
+  if (!session?.isAlive()) {
+    const path = await resolveSessionPath(sessionId);
+    if (!path || readSessionHeader(path)?.id !== sessionId || !isCurrentFeishuConfig(config)) throw new Error();
+    const opened = await startRpcSession(sessionId, path, undefined);
+    if (opened.realSessionId !== sessionId) throw new Error();
+    session = opened.session;
+  }
+  // A stale path, a rebind or a changed registry must not reroute a prompt.
+  if (session.sessionId !== sessionId || !session.isAlive() || session.hasSuppressedCompletionNotifications()
+    || !listFeishuSessions(config).some((s) => s.number === number && s.sessionId === sessionId)) throw new Error();
+  await session.send({ type: "prompt", message });
+}
+
+async function handleMessage(config: FeishuAppConfig, event: FeishuReceiveEvent): Promise<void> {
+  const input = extractText(config, event);
+  if (!input || !claimFeishuMessage(config, input.messageId)) return;
+  const text = input.text;
+  const reply = (body: string) => sendFeishuTextChunked(config, body);
+  if (/^(help|\?)$/i.test(text)) return reply(HELP_TEXT);
+  if (/^(list|all)$/i.test(text)) {
+    const sessions = listFeishuSessions(config).slice(0, /^list$/i.test(text) ? 10 : undefined);
+    if (!sessions.length) return reply("暂无已完成的会话（先在 pi-web 里跑完一个任务）");
+    const names = await liveNames();
+    const lines = sessions.map((s) => `#${s.number} ${names.get(s.sessionId) ?? s.name}`);
+    return reply(`可回复的会话（用「编号 内容」发送，如「${sessions[0].number} 继续」）：\n${lines.join("\n")}\n\n发 all 看全部，发 help 看命令`);
   }
 
-  const eventDispatcher = new Lark.EventDispatcher({}).register({
-    "im.message.receive_v1": (data: FeishuReceiveEvent) => {
-      void handleMessageEvent(data);
-    },
-  });
+  const match = /^([1-9]\d*)(?:[\s，,]+([^\s，,][\s\S]*))?$/.exec(text);
+  if (!match || !Number.isSafeInteger(Number(match[1]))) return reply(FORMAT_HINT);
+  const number = Number(match[1]);
+  const target = listFeishuSessions(config).find((s) => s.number === number);
+  if (!target) return reply(`没有 #${number} 号会话（发 list 看看有哪些）`);
+  const body = match[2];
+  if (body) {
+    try {
+      await forward(config, number, target.sessionId, body);
+    } catch {
+      return reply(`❌ 无法确认是否已转发到 #${number}，请在 pi-web 中核对。`);
+    }
+  }
+  const title = `#${number} ${(await liveNames()).get(target.sessionId) ?? target.name}`;
+  return reply(body ? `✅ 已转发到 ${title}` : `${title}\n要发内容请用「${number} 你的指令」`);
+}
 
-  const wsClient = new Lark.WSClient({
-    appId: config.appId,
-    appSecret: config.appSecret,
-    loggerLevel: Lark.LoggerLevel.info,
-  });
+declare global {
+  var __piWebFeishuInboundStarted: boolean | undefined;
+}
 
-  wsClient.start({ eventDispatcher }).then(
-    () => console.log("[pi-web] 飞书 WebSocket 已连接"),
-    (error) => console.error("[pi-web] 飞书 WebSocket 启动失败:", error instanceof Error ? error.message : error),
-  );
+/** Start at most one WebSocket per Node process, even across Next bundles. */
+export async function startFeishuInbound(): Promise<void> {
+  if (globalThis.__piWebFeishuInboundStarted) return;
+  const config = loadFeishuAppConfig();
+  if (!config) return;
+  globalThis.__piWebFeishuInboundStarted = true;
+  try {
+    const Lark = await import("@larksuiteoapi/node-sdk");
+    if (!isCurrentFeishuConfig(config)) {
+      globalThis.__piWebFeishuInboundStarted = false;
+      return;
+    }
+    const eventDispatcher = new Lark.EventDispatcher({}).register({
+      "im.message.receive_v1": (event: FeishuReceiveEvent) => {
+        void handleMessage(config, event).catch(() => console.error("[pi-web] Feishu message handling failed"));
+      },
+    });
+    const client = new Lark.WSClient({ appId: config.appId, appSecret: config.appSecret });
+    await client.start({ eventDispatcher });
+  } catch {
+    globalThis.__piWebFeishuInboundStarted = false;
+    console.error("[pi-web] Feishu listener failed to start");
+  }
 }

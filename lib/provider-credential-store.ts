@@ -4,6 +4,7 @@ import type { Credential } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import lockfile from "proper-lockfile";
 import type { ProviderCredentialType } from "@/lib/provider-listing";
+import { isRecord } from "./is-record";
 
 const AUTH_FILE_WRITE_OPTIONS = { encoding: "utf-8" as const, mode: 0o600 };
 
@@ -19,10 +20,6 @@ function ensureAuthFile(authPath: string): void {
     writeFileSync(authPath, "{}", AUTH_FILE_WRITE_OPTIONS);
     chmodSync(authPath, 0o600);
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function updateStoredCredentials<T>(
@@ -52,7 +49,10 @@ async function updateStoredCredentials<T>(
 
   try {
     throwIfCompromised();
-    const parsed: unknown = JSON.parse(readFileSync(authPath, "utf-8"));
+    // Read as pi's AuthStorage does: an empty file holds no credentials, and a
+    // byte-order mark (Notepad, Windows PowerShell 5.1's UTF-8) is not JSON.
+    const content = readFileSync(authPath, "utf-8").replace(/^\uFEFF/, "");
+    const parsed: unknown = content ? JSON.parse(content) : {};
     if (!isRecord(parsed)) throw new Error("Invalid auth.json: expected an object");
 
     const { result, changed } = update(parsed);

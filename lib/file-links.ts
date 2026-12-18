@@ -31,8 +31,96 @@ function normalizeFilePathSlashes(filePath: string): string {
   return filePath;
 }
 
-function stripLineSuffix(filePath: string): string {
-  return filePath.replace(/:\d+(?::\d+)?$/, "");
+/** Whether a path is written the way Windows writes one. */
+function isWindowsPath(filePath: string | undefined): boolean {
+  return !!filePath && (/^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith("\\\\"));
+}
+
+// Git Bash, MSYS2 and Cygwin spell a Windows drive as `/<letter>/…`, and WSL as
+// `/mnt/<letter>/…`; Cygwin's own prefix is `/cygdrive/<letter>/…`. A Windows
+// session's bash tool prints those forms verbatim, so a path quoted from a tool
+// call — a "Files changed" chip, a written-file card, a path in a reply — names
+// `D:/…` through it. Reading the leading segment as a real folder showed
+// `D:/d/work/…` on screen and made the file API answer 403.
+const SHELL_DRIVE_PATH = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/;
+
+/**
+ * Rewrite a shell-style drive path (`/d/work`, `/mnt/d/work`, `/cygdrive/d/work`)
+ * to the slash form `D:/work`, matching what pi does to the paths its bash tool
+ * reports (`normalizeWindowsShellPath`).
+ *
+ * `windowsShellPath()` in `lib/http-dispatcher.ts` is the server-side twin: same
+ * rule, native backslashes, and it also refuses a path holding one. That module
+ * loads `node:fs`, so this client-side copy is not an import of it.
+ *
+ * Decided by the caller's own path form — a Windows base directory or a
+ * `<letter>:/` href — never by `process.platform`, because this module also runs
+ * in the browser. Below a POSIX cwd a single-letter folder at the root is a real
+ * folder and keeps meaning that, so call this only after the windows-style
+ * question is answered.
+ */
+export function normalizeShellDrivePath(filePath: string): string {
+  if (!filePath.startsWith("/") || filePath.startsWith("//")) return filePath;
+  const match = filePath.match(SHELL_DRIVE_PATH);
+  if (!match) return filePath;
+  const [, drive, rest] = match;
+  return `${drive!.toUpperCase()}:/${rest ?? ""}`;
+}
+
+// A file name with a line suffix and no folder (`app.ts:42`, `README.md:3:7`,
+// `app.ts:10-20`) reads as a URL scheme (`app.ts:`), which react-markdown drops
+// and the scheme check refuses; a name with an extension and only line numbers
+// after the colon is a file.
+const BARE_FILE_LINE_HREF = /^[^\s/:?#]+\.[a-zA-Z0-9]+:\d+(?:[:-]\d+)?(?:[?#]|$)/;
+
+export function isBareFileLineHref(href: string): boolean {
+  return BARE_FILE_LINE_HREF.test(href);
+}
+
+/** Lines a file link points at, 1-based and inclusive. */
+export interface FileLineRange {
+  start: number;
+  end: number;
+}
+
+/** Where in a file a link points: a PDF page or a run of source lines. */
+export interface FileLinkTarget {
+  /** Only a link prefixed with the app origin has a second, cwd-relative reading. */
+  sameOrigin?: true;
+  page?: number;
+  lines?: FileLineRange;
+}
+
+// `:42`, `:42:7` (line and column) or `:10-20` (a range), at the end of a path.
+const LINE_SUFFIX = /:(\d+)(?:([:-])(\d+))?$/;
+// `#L42`, `#L10-L20` or `#L10-20`.
+const LINE_FRAGMENT = /^L(\d+)(?:-L?(\d+))?$/i;
+
+function parseFileLineRange(startText: string, endText = startText): FileLineRange | undefined {
+  const start = Number(startText);
+  if (!Number.isSafeInteger(start) || start < 1) return undefined;
+  const end = Number(endText);
+  return { start, end: Number.isSafeInteger(end) && end > start ? end : start };
+}
+
+function splitLineSuffix(filePath: string): { path: string; lines?: FileLineRange } {
+  const match = filePath.match(LINE_SUFFIX);
+  if (!match) return { path: filePath };
+  return {
+    path: filePath.slice(0, match.index),
+    // A column names a place in the line, not another line.
+    lines: parseFileLineRange(match[1], match[2] === "-" ? match[3] : undefined),
+  };
+}
+
+function hrefFragment(href: string): string {
+  const hashIndex = href.indexOf("#");
+  return hashIndex === -1 ? "" : href.slice(hashIndex + 1).trim();
+}
+
+function parseLineFragment(href: string): FileLineRange | undefined {
+  const match = LINE_FRAGMENT.exec(hrefFragment(href));
+  return match ? parseFileLineRange(match[1], match[2]) : undefined;
 }
 
 function normalizeLocalPath(filePath: string): string {
@@ -40,12 +128,13 @@ function normalizeLocalPath(filePath: string): string {
   const isWindowsDrive = /^[a-zA-Z]:\//.test(normalized);
   const isUnc = normalized.startsWith("//");
   const leadingSlash = normalized.startsWith("/") && !isWindowsDrive && !isUnc;
+  const rootParts = isWindowsDrive ? 1 : isUnc ? 2 : 0;
   const parts: string[] = [];
 
   for (const part of normalized.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") {
-      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+      if (parts.length > rootParts && parts[parts.length - 1] !== "..") {
         parts.pop();
       } else if (!leadingSlash && !isWindowsDrive && !isUnc) {
         parts.push(part);
@@ -56,18 +145,24 @@ function normalizeLocalPath(filePath: string): string {
   }
 
   const joined = parts.join("/");
-  if (isWindowsDrive) return joined;
+  if (isWindowsDrive) return parts.length === 1 ? `${joined}/` : joined;
   if (isUnc) return `//${joined}`;
   return leadingSlash ? `/${joined}` : joined;
 }
 
-export function isPathInside(candidate: string, root: string): boolean {
+function isPathInside(candidate: string, root: string): boolean {
   const normalizedCandidate = normalizeLocalPath(candidate).replace(/\/+$/, "");
   const normalizedRoot = normalizeLocalPath(root).replace(/\/+$/, "");
   const useCaseInsensitive = /^[a-zA-Z]:\//.test(normalizedCandidate) || /^[a-zA-Z]:\//.test(normalizedRoot);
   const filePath = useCaseInsensitive ? normalizedCandidate.toLowerCase() : normalizedCandidate;
   const rootPath = useCaseInsensitive ? normalizedRoot.toLowerCase() : normalizedRoot;
   return filePath === rootPath || filePath.startsWith(`${rootPath}/`);
+}
+
+export function resolveCwdRelativeLinkedFile(path: string, cwd: string): string | null {
+  if (!cwd || !path.startsWith("/") || path.startsWith("//") || isPathInside(path, cwd)) return null;
+  const candidate = normalizeLocalPath(`${normalizeFilePathSlashes(cwd)}${path}`);
+  return isPathInside(candidate, cwd) ? candidate : null;
 }
 
 function looksLikeRelativeFileHref(href: string): boolean {
@@ -92,34 +187,26 @@ function fileUrlToPath(href: string): string | null {
   }
 }
 
-/**
- * Extract the pathname of an http(s) URL that points at this Pi Web instance.
- * The model sometimes links files as `http://127.0.0.1:30142/<path>`; the
- * pathname is then a filesystem path reference, not an external resource.
- */
-function sameOriginUrlPath(href: string, selfOrigin: string): string | null {
-  let url: URL;
-  try {
-    url = new URL(href);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  if (url.origin.toLowerCase() !== selfOrigin.toLowerCase()) return null;
-  const pathname = safeDecode(url.pathname);
-  if (!pathname || pathname === "/") return null;
-  const normalized = pathname.startsWith("/") ? pathname : `/${pathname}`;
-  const lower = normalized.toLowerCase();
-  if (lower.startsWith("/api/") || lower.startsWith("/_next/")) return null;
-  return normalized;
-}
-
 export function resolveLocalFileHref(
   href: string | undefined,
   baseDir?: string,
   relativeRoot = baseDir,
   selfOrigin?: string,
 ): string | null {
+  return resolveLocalFileLink(href, baseDir, relativeRoot, selfOrigin)?.path ?? null;
+}
+
+/**
+ * A local file link's path and target. A valid line suffix (`:42`, `:42:7`,
+ * `:10-20`) takes precedence over a source anchor (`#L42`, `#L10-L20`).
+ * A PDF's `#page=N` is parsed separately.
+ */
+export function resolveLocalFileLink(
+  href: string | undefined,
+  baseDir?: string,
+  relativeRoot = baseDir,
+  selfOrigin?: string,
+): { path: string; target?: FileLinkTarget } | null {
   if (!href) return null;
 
   const cleanHref = href.split("#", 1)[0].split("?", 1)[0].trim();
@@ -127,22 +214,29 @@ export function resolveLocalFileHref(
 
   let candidate: string | null = null;
   let candidateKind: "absolute" | "relative" | null = null;
-  const decodedHref = safeDecode(cleanHref);
+  const sameOrigin = selfOrigin && /^https?:\/\//i.test(cleanHref);
+  let decodedHref: string;
+  if (sameOrigin) {
+    try {
+      const url = new URL(cleanHref);
+      if (url.origin !== selfOrigin || url.username || url.password) return null;
+      const path = decodeURIComponent(url.pathname);
+      if (path.startsWith("//") || path.includes("\\") || path.includes("\0")) return null;
+      decodedHref = normalizeLocalPath(path);
+      if (decodedHref === "/" || /^\/(?:api|_next)(?:\/|$)/i.test(decodedHref)) return null;
+    } catch {
+      return null;
+    }
+  } else {
+    decodedHref = safeDecode(cleanHref);
+  }
   const isBackslashUncPath = decodedHref.startsWith("\\\\");
   const normalizedHref = normalizeFilePathSlashes(decodedHref);
   const lowerHref = normalizedHref.toLowerCase();
 
   if (lowerHref.startsWith("/api/") || lowerHref.startsWith("/_next/")) return null;
   if (!isBackslashUncPath && normalizedHref.startsWith("//")) return null;
-
-  if (selfOrigin) {
-    const selfPath = sameOriginUrlPath(cleanHref, selfOrigin);
-    if (selfPath !== null) {
-      return stripLineSuffix(normalizeLocalPath(selfPath));
-    }
-  }
-
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(normalizedHref) && !lowerHref.startsWith("file:") && !/^[a-zA-Z]:\//.test(normalizedHref)) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(normalizedHref) && !lowerHref.startsWith("file:") && !/^[a-zA-Z]:\//.test(normalizedHref) && !isBareFileLineHref(normalizedHref)) {
     return null;
   }
 
@@ -154,7 +248,9 @@ export function resolveLocalFileHref(
     candidate = normalizedHref;
     candidateKind = "absolute";
   } else if (normalizedHref.startsWith("/")) {
-    candidate = normalizedHref;
+    // A Windows session's shell prints a drive as `/d/…`; below a Windows base that
+    // is the drive, not a folder under the filesystem root.
+    candidate = isWindowsPath(baseDir) ? normalizeShellDrivePath(normalizedHref) : normalizedHref;
     candidateKind = "absolute";
   } else if (baseDir && looksLikeRelativeFileHref(normalizedHref)) {
     candidate = `${normalizeFilePathSlashes(baseDir).replace(/\/+$/, "")}/${normalizedHref}`;
@@ -163,25 +259,20 @@ export function resolveLocalFileHref(
 
   if (!candidate) return null;
 
-  const filePath = stripLineSuffix(normalizeLocalPath(candidate));
+  const { path: filePath, lines: suffixLines } = splitLineSuffix(normalizeLocalPath(candidate));
   if (candidateKind === "relative" && relativeRoot && !isPathInside(filePath, relativeRoot)) return null;
-  return filePath;
+  const lines = suffixLines ?? parseLineFragment(href);
+  const page = parsePdfPageFragment(href) ?? undefined;
+  const target = page || lines ? { page, lines } : undefined;
+  return { path: filePath, target: sameOrigin ? { ...target, sameOrigin: true } : target };
 }
 
 const PDF_PAGE_FRAGMENT = /^page=(\d+)$/i;
 
-/**
- * Read the PDF Open Parameters page selector (`#page=12`) from a markdown href.
- *
- * Only the `page` fragment is understood; every other fragment is ignored so
- * that unknown anchors keep their previous behaviour. Returns null when the href
- * has no usable page fragment.
- */
+/** Read a PDF page selector (`#page=12`) from a Markdown href. */
 export function parsePdfPageFragment(href: string | undefined): number | null {
   if (!href) return null;
-  const hashIndex = href.indexOf("#");
-  if (hashIndex === -1) return null;
-  const match = href.slice(hashIndex + 1).trim().match(PDF_PAGE_FRAGMENT);
+  const match = PDF_PAGE_FRAGMENT.exec(hrefFragment(href));
   if (!match) return null;
   const page = Number.parseInt(match[1], 10);
   return Number.isInteger(page) && page > 0 ? page : null;
@@ -191,19 +282,20 @@ export function parsePdfPageFragment(href: string | undefined): number | null {
 export function resolveLocalFilePath(filePath: string | undefined, baseDir?: string): string | null {
   if (!filePath) return null;
 
-  const windowsStyle = /^[a-zA-Z]:[\\/]/.test(filePath) ||
-    filePath.startsWith("\\\\") ||
-    (baseDir !== undefined && (/^[a-zA-Z]:[\\/]/.test(baseDir) || baseDir.startsWith("\\\\")));
+  const windowsStyle = isWindowsPath(filePath) || isWindowsPath(baseDir);
   const normalizeSlashes = (value: string) => windowsStyle ? value.replace(/\\/g, "/") : value;
   const normalizedPath = normalizeSlashes(filePath);
   const normalizedBase = baseDir ? normalizeSlashes(baseDir).replace(/\/+$/, "") : undefined;
 
   const isDriveAbsolute = /^[a-zA-Z]:\//.test(normalizedPath);
   const isUncAbsolute = normalizedPath.startsWith("//");
+  // A Windows shell prints a drive as `/d/…`; that is absolute, not a folder beside
+  // the cwd's drive. Joining it produced `D:/d/work/…`, which the file API refused.
+  const shellDrivePath = windowsStyle ? normalizeShellDrivePath(normalizedPath) : normalizedPath;
   let candidate: string;
 
-  if (isDriveAbsolute || isUncAbsolute) {
-    candidate = normalizedPath;
+  if (isDriveAbsolute || isUncAbsolute || shellDrivePath !== normalizedPath) {
+    candidate = shellDrivePath;
   } else if (normalizedPath.startsWith("/")) {
     const windowsRoot = normalizedBase?.match(/^([a-zA-Z]:)(?:\/|$)/)?.[1]
       ?? normalizedBase?.match(/^(\/\/[^/]+\/[^/]+)(?:\/|$)/)?.[1];
@@ -214,18 +306,4 @@ export function resolveLocalFilePath(filePath: string | undefined, baseDir?: str
   }
 
   return normalizeLocalPath(candidate);
-}
-
-/**
- * Alternate reading for a linked file that resolved to an absolute path outside
- * the project: the model may have prefixed a cwd-relative path with the app
- * origin (e.g. `http://127.0.0.1:30142/tmp/report.md` meaning `<cwd>/tmp/report.md`).
- * Returns `<cwd>/<path>` when that reading stays inside the project, else null.
- */
-export function resolveCwdRelativeLinkedFile(path: string, cwd: string): string | null {
-  if (!path.startsWith("/")) return null;
-  const base = normalizeFilePathSlashes(cwd).replace(/\/+$/, "");
-  const candidate = stripLineSuffix(normalizeLocalPath(`${base}/${path}`));
-  if (candidate === path || !isPathInside(candidate, cwd)) return null;
-  return candidate;
 }

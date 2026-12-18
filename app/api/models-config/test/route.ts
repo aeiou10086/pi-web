@@ -2,21 +2,16 @@ import { NextResponse } from "next/server";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { completeSimple, type AssistantMessage } from "@earendil-works/pi-ai/compat";
+import { randomUUID } from "crypto";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
+import { errorMessage } from "@/lib/errors";
+import { isRecord } from "@/lib/is-record";
 
 export const dynamic = "force-dynamic";
 
 const TEST_TIMEOUT_MS = 20_000;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function getAssistantText(message: AssistantMessage): string {
   return message.content
@@ -66,8 +61,8 @@ export async function POST(req: Request) {
     const model = modelRuntime.getModel(providerName, modelId);
     if (!model) return NextResponse.json({ ok: false, error: `Model not found: ${providerName}/${modelId}` });
 
-    const resolved = await modelRuntime.getAuth(model);
-    if (!resolved?.auth.apiKey) {
+    // A status check, not getAuth(): the request resolves auth itself, so a `!command` key runs once.
+    if (!modelRuntime.getProviderAuthStatus(providerName).configured) {
       return NextResponse.json({ ok: false, error: `No API key found for "${providerName}"` });
     }
 
@@ -77,15 +72,16 @@ export async function POST(req: Request) {
     const startedAt = Date.now();
 
     try {
-      const message = await completeSimple(model, {
+      // The runtime adds the auth, models.json and session headers a chat request gets
+      // (opencode.ai refuses a request without x-opencode-session). One fresh id per probe.
+      const message = await modelRuntime.completeSimple(model, {
         messages: [{
           role: "user",
           content: "Reply with OK only.",
           timestamp: Date.now(),
         }],
       }, {
-        apiKey: resolved.auth.apiKey,
-        headers: resolved.auth.headers,
+        sessionId: randomUUID(),
         maxTokens: 16,
         timeoutMs: TEST_TIMEOUT_MS,
         maxRetries: 0,

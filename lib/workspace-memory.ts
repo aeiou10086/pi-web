@@ -1,3 +1,5 @@
+import { getBrowserStorage } from "./browser-storage";
+
 /**
  * Per-workspace "last open session" memory.
  *
@@ -7,7 +9,7 @@
  *
  * The workspace key is the server-provided project identity when known, so
  * Windows path variants and all worktrees of one repo share one memory slot.
- * Transient and legacy session objects fall back to projectRoot/cwd.
+ * Transient and legacy rows fall back to the SSH identity or projectRoot/cwd.
  *
  * Stored in localStorage; best-effort (silently ignored when unavailable).
  */
@@ -18,15 +20,6 @@ interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
-}
-
-function getBrowserStorage(): StorageLike | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
 }
 
 function readMap(storage: StorageLike): Record<string, string | undefined> {
@@ -88,22 +81,12 @@ export function clearLastOpen(
   }
 }
 
-/**
- * Workspace identity for a session: resolved project key when known, else the
- * remote workspace identity, else the project root, else cwd.
- *
- * The remote identity has to sit before projectRoot/cwd: a remote session's cwd
- * is the local anchor dir (`<agentDir>/remote-workspaces/<hash>`), which is an
- * implementation detail and must never become a workspace identity of its own.
- */
+/** A promoted remote row can have its descriptor before it has server project info. */
 export function workspaceKeyOf(session: {
   cwd: string;
   projectRoot?: string | null;
   projectKey?: string | null;
   remoteWorkspace?: { workspaceKey: string } | null;
 }): string {
-  return session.projectKey
-    ?? session.remoteWorkspace?.workspaceKey
-    ?? session.projectRoot
-    ?? session.cwd;
+  return session.projectKey ?? session.remoteWorkspace?.workspaceKey ?? session.projectRoot ?? session.cwd;
 }

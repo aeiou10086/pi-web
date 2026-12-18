@@ -47,8 +47,12 @@ differ from their originals:
 | `components/FileViewer.tsx`, `FileExplorer.tsx`, `MarkdownBody.tsx` | Load images, media and downloads from the static snapshot |
 | `lib/subagent-extension.ts`, `lib/terminal-manager.ts` | Types only; the originals are server code |
 
-To pick up UI changes from the main project, copy the updated files over and
-re-apply the changes above (search for `demo` / `@/mock` in those files).
+**The demo is frozen.** Its copies were last synced in November 2026 and no
+longer follow the main project, which has moved on since; the demo shows that
+version of the UI. Changes to the app do not need to be copied here.
+
+Should it ever be synced again: copy the updated files over and re-apply the
+changes above (search for `demo` / `@/mock` in those files).
 
 ## Isolation from Pi Web
 
@@ -80,7 +84,11 @@ To preview the build under a sub-path the way GitHub Pages serves it, set
 
 ## Deployment
 
-`.github/workflows/demo-pages.yml` builds the demo on every push to `main` and
-deploys `out/` to GitHub Pages. Enable Pages once under **Settings → Pages →
-Source: GitHub Actions**; the site is then served at
+`.github/workflows/demo-pages.yml` builds the demo and deploys `out/` to GitHub
+Pages when a push to `main` changes `demo/` or the root `package.json`, so every
+release redeploys it with the new version. The repository snapshot in its file
+explorer is taken then too, so it can trail `main` between releases. The
+`github-pages` environment accepts deployments from `main` only; run the
+workflow by hand from `main` to redeploy at other times. Enable Pages once
+under **Settings → Pages → Source: GitHub Actions**; the site is then served at
 `https://<owner>.github.io/<repo>/`.

@@ -2,8 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { ToolEntry } from "@/lib/tool-presets";
-
-type Translate = (key: string, params?: Record<string, string | number>) => string;
+import type { Translate } from "@/lib/i18n/types";
 
 interface Props {
   loading: boolean;
@@ -96,19 +95,24 @@ function EmptyState({ children }: { children: string }) {
 }
 
 export function ToolDefinitionsPanel({ loading, tools, translate }: Props) {
-  const activeTools = useMemo(() => tools?.filter((tool) => tool.active) ?? null, [tools]);
+  // What the model is sent: under codemode's "only" mode the active built-in tools are reached
+  // from scripts, and codemode's description lists them.
+  const declaredTools = useMemo(
+    () => tools?.filter((tool) => tool.active && !tool.declarationHidden) ?? null,
+    [tools],
+  );
   const [selectedToolName, setSelectedToolName] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedToolName((current) => (
-      activeTools?.some((tool) => tool.name === current)
+      declaredTools?.some((tool) => tool.name === current)
         ? current
-        : activeTools?.[0]?.name ?? null
+        : declaredTools?.[0]?.name ?? null
     ));
-  }, [activeTools]);
+  }, [declaredTools]);
 
-  const selectedTool = activeTools?.find((tool) => tool.name === selectedToolName)
-    ?? activeTools?.[0]
+  const selectedTool = declaredTools?.find((tool) => tool.name === selectedToolName)
+    ?? declaredTools?.[0]
     ?? null;
   const fields = selectedTool ? getToolParameterFields(selectedTool.parameters) : [];
 
@@ -116,7 +120,7 @@ export function ToolDefinitionsPanel({ loading, tools, translate }: Props) {
     <div className="tool-definitions-panel">
       <nav className="tool-definitions-sidebar" aria-label={translate("tools.title")}>
         <div className="tool-definitions-list">
-          {activeTools && activeTools.length > 0 ? activeTools.map((tool) => {
+          {declaredTools && declaredTools.length > 0 ? declaredTools.map((tool) => {
             const selected = tool.name === selectedTool?.name;
             return (
               <button
@@ -129,7 +133,7 @@ export function ToolDefinitionsPanel({ loading, tools, translate }: Props) {
                 <code>{tool.name}</code>
               </button>
             );
-          }) : activeTools ? (
+          }) : declaredTools ? (
             <EmptyState>{translate("tools.noTools")}</EmptyState>
           ) : (
             <EmptyState>{loading ? translate("tools.loading") : translate("tools.load")}</EmptyState>
@@ -197,7 +201,7 @@ export function ToolDefinitionsPanel({ loading, tools, translate }: Props) {
           </div>
         ) : (
           <EmptyState>
-            {activeTools
+            {declaredTools
               ? translate("tools.noTools")
               : loading
                 ? translate("tools.loading")
@@ -206,170 +210,6 @@ export function ToolDefinitionsPanel({ loading, tools, translate }: Props) {
         )}
       </section>
 
-      <style>{`
-        .tool-definitions-panel {
-          display: grid;
-          grid-template-columns: clamp(112px, 26%, 220px) minmax(0, 1fr);
-          height: min(600px, 75dvh);
-          min-height: 240px;
-          overflow: hidden;
-          background: var(--bg-panel);
-          border-bottom: 1px solid var(--border);
-        }
-        .tool-definitions-sidebar,
-        .tool-definition-detail {
-          display: flex;
-          min-width: 0;
-          min-height: 0;
-          flex-direction: column;
-        }
-        .tool-definitions-sidebar {
-          border-right: 1px solid var(--border);
-          background: color-mix(in srgb, var(--bg-panel) 94%, var(--bg));
-        }
-        .tool-definitions-list,
-        .tool-definition-scroll {
-          min-height: 0;
-          flex: 1;
-          overflow: auto;
-        }
-        .tool-definitions-item {
-          display: flex;
-          width: 100%;
-          min-height: 38px;
-          align-items: center;
-          padding: 8px 12px;
-          border: none;
-          border-bottom: 1px solid var(--border);
-          background: transparent;
-          color: var(--text-muted);
-          cursor: pointer;
-          text-align: left;
-        }
-        .tool-definitions-item:hover {
-          background: var(--bg-hover);
-          color: var(--text);
-        }
-        .tool-definitions-item.selected {
-          background: var(--bg-selected);
-          box-shadow: inset 2px 0 0 var(--accent);
-          color: var(--text);
-        }
-        .tool-definitions-item code {
-          max-width: 100%;
-          color: inherit;
-          font-size: 11px;
-          font-weight: 600;
-          overflow-wrap: anywhere;
-        }
-        .tool-definition-scroll {
-          padding: 14px 16px 20px;
-        }
-        .tool-definition-section + .tool-definition-section {
-          margin-top: 18px;
-        }
-        .tool-definition-section-label {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-          margin-bottom: 7px;
-          color: var(--text-dim);
-          font-size: 11px;
-          font-weight: 600;
-        }
-        .tool-definition-section-label > span:last-child {
-          font-weight: 400;
-          white-space: nowrap;
-        }
-        .tool-definition-description {
-          color: var(--text-muted);
-          font-size: 12px;
-          line-height: 1.55;
-          overflow-wrap: anywhere;
-          white-space: pre-wrap;
-        }
-        .tool-definition-fields {
-          border-top: 1px solid var(--border);
-        }
-        .tool-definition-field {
-          display: grid;
-          grid-template-columns: minmax(88px, 0.75fr) minmax(0, 1.5fr);
-          gap: 12px;
-          padding: 9px 0;
-          border-bottom: 1px solid var(--border);
-          font-size: 11px;
-          line-height: 1.45;
-        }
-        .tool-definition-field-name {
-          display: flex;
-          min-width: 0;
-          flex-direction: column;
-          gap: 3px;
-          color: var(--text);
-        }
-        .tool-definition-field-name code {
-          overflow-wrap: anywhere;
-        }
-        .tool-definition-field-name span {
-          color: var(--text-dim);
-          font-size: 10px;
-        }
-        .tool-definition-field-name span.required {
-          color: var(--accent);
-        }
-        .tool-definition-field-value {
-          min-width: 0;
-          color: var(--text-muted);
-          overflow-wrap: anywhere;
-        }
-        .tool-definition-type {
-          display: block;
-          margin-bottom: 3px;
-          color: var(--text);
-        }
-        .tool-definition-meta {
-          margin-top: 4px;
-          color: var(--text-dim);
-        }
-        .tool-definition-meta code {
-          color: var(--text-muted);
-        }
-        .tool-definition-no-parameters {
-          padding: 2px 0 10px;
-          color: var(--text-dim);
-          font-size: 11px;
-        }
-        .tool-definition-guidelines {
-          margin: 0;
-          padding-left: 18px;
-          color: var(--text-muted);
-          font-size: 11px;
-          line-height: 1.5;
-        }
-        .tool-definitions-empty {
-          padding: 14px 12px;
-          color: var(--text-muted);
-          font-size: 12px;
-          font-style: italic;
-          overflow-wrap: anywhere;
-        }
-        @media (max-width: 640px) {
-          .tool-definitions-panel {
-            grid-template-columns: 112px minmax(0, 1fr);
-          }
-          .tool-definitions-item {
-            padding: 8px 10px;
-          }
-          .tool-definition-scroll {
-            padding: 12px;
-          }
-          .tool-definition-field {
-            grid-template-columns: minmax(74px, 0.7fr) minmax(0, 1.3fr);
-            gap: 9px;
-          }
-        }
-      `}</style>
     </div>
   );
 }

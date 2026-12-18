@@ -3,9 +3,12 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import type { SubagentProfilesResponse, SubagentSettingsResponse } from "@/lib/api-types";
+import type { ProjectTrustStatus, SubagentProfilesResponse, SubagentSettingsResponse } from "@/lib/api-types";
 import { sendAgentCommand } from "@/lib/agent-client";
+import { displayPathWithin, shortenPath } from "@/lib/display-path";
 import type { ModelsData } from "@/lib/models-cache";
+import { THINKING_LEVELS } from "@/lib/thinking-levels";
+import { editableProfile, profileKey, profileModelBase, withSortedTools, type EditableProfile } from "./agents-config-helpers";
 import { isSubagentProfileOverridden } from "@/lib/subagent-profile-precedence";
 import type { SubagentProfile, SubagentScope, SubagentWritableScope } from "@/lib/subagents";
 import {
@@ -24,6 +27,8 @@ import {
   ConfigFooter,
   ConfigListAction,
   ConfigPanelShell,
+  ConfigSaveTarget,
+  ConfigScopeTag,
   ConfigSidebar,
   ConfigSidebarGroupLabel,
   ConfigSidebarItem,
@@ -34,11 +39,14 @@ import {
   ConfigSwitch,
 } from "./SettingsUi";
 import { ModelSelector } from "./ModelSelector";
+import { projectTrustReloadKey } from "./settings-ui-helpers";
+import { sameSettingsDraft } from "@/lib/settings-draft";
+import { readJsonOrThrow } from "@/lib/fetch-json";
+import { errorMessage } from "@/lib/errors";
 
 const TOOL_OPTIONS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-const THINKING_OPTIONS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const THINKING_OPTIONS = ["", ...THINKING_LEVELS] as const;
 
-type EditableProfile = Omit<SubagentProfile, "scope" | "filePath">;
 type EditorMode = "view" | "edit" | "create";
 
 const EMPTY_PROFILE: EditableProfile = {
@@ -49,6 +57,8 @@ const EMPTY_PROFILE: EditableProfile = {
   tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
   loadSkills: false,
   loadExtensions: false,
+  codemode: "off",
+  mcp: "off",
   promptMode: "append",
   inheritContext: false,
   runInBackground: false,
@@ -74,29 +84,6 @@ const disabledInputStyle: CSSProperties = {
   cursor: "default",
 };
 
-function editableProfile(profile: SubagentProfile): EditableProfile {
-  return {
-    name: profile.name,
-    displayName: profile.displayName,
-    description: profile.description,
-    systemPrompt: profile.systemPrompt,
-    tools: [...profile.tools],
-    loadSkills: profile.loadSkills,
-    loadExtensions: profile.loadExtensions,
-    promptMode: profile.promptMode,
-    ...(profile.model ? { model: profile.model } : {}),
-    ...(profile.thinking ? { thinking: profile.thinking } : {}),
-    ...(profile.maxTurns ? { maxTurns: profile.maxTurns } : {}),
-    inheritContext: profile.inheritContext,
-    runInBackground: profile.runInBackground,
-    enabled: profile.enabled,
-  };
-}
-
-function profileKey(profile: Pick<SubagentProfile, "scope" | "name">): string {
-  return `${profile.scope}:${profile.name}`;
-}
-
 function duplicateProfileName(name: string, profiles: readonly SubagentProfile[]): string {
   const existing = new Set(profiles.map((profile) => profile.name.toLowerCase()));
   const base = `${name}-copy`;
@@ -119,21 +106,11 @@ function isTogglableScope(scope: SubagentScope): boolean {
   return isWritableScope(scope) || scope === "builtin";
 }
 
-function shortenPath(path: string): string {
-  return path.replace(/^\/(?:Users|home)\/[^/]+/, "~");
-}
-
 function displayProfilePath(profile: SubagentProfile, cwd: string): string | null {
   if (!profile.filePath) return null;
-  if ((profile.scope === "project" || profile.scope === "workspace") && profile.filePath.startsWith(cwd)) {
-    const relative = profile.filePath.slice(cwd.length).replace(/^[/\\]/, "");
-    return `./${relative}`;
-  }
-  return shortenPath(profile.filePath);
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return <ConfigField label={label}>{children}</ConfigField>;
+  return profile.scope === "project" || profile.scope === "workspace"
+    ? displayPathWithin(profile.filePath, cwd)
+    : shortenPath(profile.filePath);
 }
 
 function Toggle({ checked, disabled, label, onChange }: { checked: boolean; disabled: boolean; label: string; onChange: (checked: boolean) => void }) {
@@ -151,12 +128,18 @@ export function AgentsConfig({
   onClose,
   onReloaded,
   embedded = false,
+  trust,
+  onDirtyChange,
 }: {
   cwd: string;
   sessionId?: string | null;
   onClose: () => void;
   onReloaded?: () => void;
   embedded?: boolean;
+  /** The page's trust status for `cwd`; a new decision loads the model list again. */
+  trust?: ProjectTrustStatus | null;
+  /** Reports whether closing Settings, or opening another profile, would discard the draft. */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const isMobile = useIsMobile();
   const { t } = useI18n();
@@ -166,6 +149,8 @@ export function AgentsConfig({
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(() => getLastSettingsSelection("agents", cwd));
   const [draft, setDraft] = useState<EditableProfile>(EMPTY_PROFILE);
+  /** The create form's first draft: an untouched New profile closes without a prompt. */
+  const [createdDraft, setCreatedDraft] = useState<EditableProfile>(EMPTY_PROFILE);
   const [mode, setMode] = useState<EditorMode>("view");
   const [targetScope, setTargetScope] = useState<SubagentWritableScope>("global");
   const [loading, setLoading] = useState(true);
@@ -187,17 +172,28 @@ export function AgentsConfig({
   );
   const modelSelectorOptions = useMemo(() => modelOptions.map((model) => ({
     provider: model.provider,
+    providerName: model.providerName,
     modelId: model.id,
     name: model.name,
   })), [modelOptions]);
+
+  /**
+   * The draft as the file holds it: the list's profile, or the create form's
+   * first value. A read-only built-in is never a change. Changing every field
+   * back to its loaded value makes the panel clean again; the tools are an
+   * allow-list, so a tool switched off and on again (now last) is no change.
+   */
+  const savedDraft = mode === "create" ? createdDraft : selected ? editableProfile(selected) : null;
+  const dirty = !loading && mode !== "view" && savedDraft !== null
+    && !sameSettingsDraft(withSortedTools(draft), withSortedTools(savedDraft));
+  const confirmDiscardDraft = () => !dirty || window.confirm(t("settings.discardChanges"));
 
   const loadProfiles = useCallback(async (preferredKey?: string) => {
     setLoading(true);
     setError(null);
     try {
       const response = await fetch(`/api/subagents/profiles?cwd=${encodeURIComponent(cwd)}`, { cache: "no-store" });
-      const data = await response.json() as Partial<SubagentProfilesResponse> & { error?: string };
-      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+      const data = await readJsonOrThrow<Partial<SubagentProfilesResponse>>(response);
       const next = data.profiles ?? [];
       setProfiles(next);
       const rememberedKey = preferredKey ?? getLastSettingsSelection("agents", cwd);
@@ -213,7 +209,7 @@ export function AgentsConfig({
         if (isWritableScope(chosen.scope)) setTargetScope(chosen.scope);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(errorMessage(cause));
     } finally {
       setLoading(false);
     }
@@ -233,15 +229,13 @@ export function AgentsConfig({
           cache: "no-store",
           signal: controller.signal,
         });
-        const data = await response.json() as Partial<SubagentSettingsResponse> & { error?: string };
-        if (!response.ok || data.error || typeof data.enabled !== "boolean") {
-          throw new Error(data.error ?? `HTTP ${response.status}`);
-        }
+        const data = await readJsonOrThrow<Partial<SubagentSettingsResponse>>(response);
+        if (typeof data.enabled !== "boolean") throw new Error(`HTTP ${response.status}`);
         setBuiltInEnabled(data.enabled);
         if (typeof data.maxConcurrent === "number") setMaxConcurrent(data.maxConcurrent);
       } catch (cause) {
         if (controller.signal.aborted) return;
-        setSettingsError(cause instanceof Error ? cause.message : String(cause));
+        setSettingsError(errorMessage(cause));
       } finally {
         if (!controller.signal.aborted) setSettingsLoading(false);
       }
@@ -254,27 +248,38 @@ export function AgentsConfig({
   }, [cwd, selectedKey]);
 
   useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
+  // The model list follows the folder's trust: GET /api/models leaves out an
+  // untrusted project's extensions, which can register providers. Trust can
+  // change while this section stays mounted (hidden) in Settings, by trusting
+  // from Settings › MCP; a new decision loads the list again in place, keeping
+  // any profile draft.
+  const trustKey = projectTrustReloadKey(trust);
+  useEffect(() => {
     const controller = new AbortController();
     setModelsLoading(true);
     setModelsError(null);
     void (async () => {
       try {
         const response = await fetch(`/api/models?cwd=${encodeURIComponent(cwd)}`, { signal: controller.signal });
-        const data = await response.json() as Partial<ModelsData> & { error?: string };
-        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+        const data = await readJsonOrThrow<Partial<ModelsData>>(response);
         setModelOptions(data.modelList ?? []);
         setModelsError(data.modelError ?? null);
       } catch (cause) {
         if (controller.signal.aborted) return;
-        setModelsError(cause instanceof Error ? cause.message : String(cause));
+        setModelsError(errorMessage(cause));
       } finally {
         if (!controller.signal.aborted) setModelsLoading(false);
       }
     })();
     return () => controller.abort();
-  }, [cwd]);
+  }, [cwd, trustKey]);
 
   const selectProfile = (profile: SubagentProfile) => {
+    if (!confirmDiscardDraft()) return;
     setSelectedKey(profileKey(profile));
     setDraft(editableProfile(profile));
     setMode(isWritableScope(profile.scope) ? "edit" : "view");
@@ -283,25 +288,30 @@ export function AgentsConfig({
   };
 
   const beginCreate = () => {
+    if (!confirmDiscardDraft()) return;
     let name = "custom-agent";
     let suffix = 2;
     while (profiles.some((profile) => profile.name === name)) name = `custom-agent-${suffix++}`;
+    const created = { ...EMPTY_PROFILE, name, displayName: name };
     setSelectedKey(null);
-    setDraft({ ...EMPTY_PROFILE, name, displayName: name });
+    setDraft(created);
+    setCreatedDraft(created);
     setMode("create");
     setTargetScope("global");
     setError(null);
   };
 
   const beginDuplicate = () => {
-    if (!selected) return;
+    if (!selected || !confirmDiscardDraft()) return;
     const name = duplicateProfileName(selected.name, profiles);
-    setSelectedKey(null);
-    setDraft({
+    const duplicated = {
       ...editableProfile(selected),
       name,
       displayName: t("agents.copyName", { name: selected.displayName }),
-    });
+    };
+    setSelectedKey(null);
+    setDraft(duplicated);
+    setCreatedDraft(duplicated);
     setMode("create");
     setTargetScope(isWritableScope(selected.scope) ? selected.scope : "global");
     setError(null);
@@ -317,13 +327,13 @@ export function AgentsConfig({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cwd, scope: targetScope, profile: draft }),
       });
-      const data = await response.json() as { profile?: SubagentProfile; error?: string };
-      if (!response.ok || data.error || !data.profile) throw new Error(data.error ?? `HTTP ${response.status}`);
+      const data = await readJsonOrThrow<{ profile?: SubagentProfile }>(response);
+      if (!data.profile) throw new Error(`HTTP ${response.status}`);
       await loadProfiles(profileKey(data.profile));
       setSavedOk(true);
       setTimeout(() => setSavedOk(false), 2000);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(errorMessage(cause));
     } finally {
       setSaving(false);
     }
@@ -340,11 +350,10 @@ export function AgentsConfig({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cwd, scope: selected.scope, name: selected.name }),
       });
-      const data = await response.json() as { error?: string };
-      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+      await readJsonOrThrow(response);
       await loadProfiles();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(errorMessage(cause));
     } finally {
       setSaving(false);
     }
@@ -362,13 +371,15 @@ export function AgentsConfig({
       ? displayProfilePath(selected, cwd) ?? t("agents.builtinPath")
       : "";
   const fullPath = creating ? displayedPath : selected?.filePath ?? displayedPath;
-  const selectedModelAvailable = !draft.model || modelOptions.some((model) => `${model.provider}/${model.id}` === draft.model);
+  const isListedModel = (reference: string) => modelOptions.some((model) => `${model.provider}/${model.id}` === reference);
+  const draftModelBase = draft.model && profileModelBase(draft.model, isListedModel);
+  const selectedModelAvailable = !draftModelBase || isListedModel(draftModelBase);
   const selectedModel = (() => {
-    if (!draft.model) return null;
-    const separator = draft.model.indexOf("/");
+    if (!draftModelBase) return null;
+    const separator = draftModelBase.indexOf("/");
     return separator < 0
-      ? { provider: "", modelId: draft.model }
-      : { provider: draft.model.slice(0, separator), modelId: draft.model.slice(separator + 1) };
+      ? { provider: "", modelId: draftModelBase }
+      : { provider: draftModelBase.slice(0, separator), modelId: draftModelBase.slice(separator + 1) };
   })();
   const controlStyle = disabled ? { ...inputStyle, ...disabledInputStyle } : inputStyle;
   const switchDisabled = creating
@@ -377,6 +388,8 @@ export function AgentsConfig({
   const update = <K extends keyof EditableProfile>(key: K, value: EditableProfile[K]) => {
     setDraft((current) => ({ ...current, [key]: value }));
   };
+  // As `buildSubagentPromptPlan()` decides: no tools, skills or extensions.
+  const chatOnlyDraft = draft.tools.length === 0 && !draft.loadSkills && !draft.loadExtensions;
 
   const toggleEnabled = async (enabled: boolean) => {
     if (creating) {
@@ -392,13 +405,13 @@ export function AgentsConfig({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cwd, scope: selected.scope, name: selected.name, enabled }),
       });
-      const data = await response.json() as { profile?: SubagentProfile; error?: string };
-      if (!response.ok || data.error || !data.profile) throw new Error(data.error ?? `HTTP ${response.status}`);
+      const data = await readJsonOrThrow<{ profile?: SubagentProfile }>(response);
+      if (!data.profile) throw new Error(`HTTP ${response.status}`);
       const saved = data.profile;
       setProfiles((current) => current.map((profile) => profileKey(profile) === profileKey(saved) ? saved : profile));
       setDraft((current) => ({ ...current, enabled: saved.enabled }));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(errorMessage(cause));
     } finally {
       setToggling(false);
     }
@@ -413,14 +426,12 @@ export function AgentsConfig({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
       });
-      const data = await response.json() as Partial<SubagentSettingsResponse> & { error?: string };
-      if (!response.ok || data.error || typeof data.enabled !== "boolean") {
-        throw new Error(data.error ?? `HTTP ${response.status}`);
-      }
+      const data = await readJsonOrThrow<Partial<SubagentSettingsResponse>>(response);
+      if (typeof data.enabled !== "boolean") throw new Error(`HTTP ${response.status}`);
       setBuiltInEnabled(data.enabled);
       setReloadNeeded(Boolean(sessionId));
     } catch (cause) {
-      setSettingsError(cause instanceof Error ? cause.message : String(cause));
+      setSettingsError(errorMessage(cause));
     } finally {
       setSettingsSaving(false);
     }
@@ -435,11 +446,11 @@ export function AgentsConfig({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ maxConcurrent: value }),
       });
-      const data = await response.json() as Partial<SubagentSettingsResponse> & { error?: string };
-      if (!response.ok || data.error || typeof data.maxConcurrent !== "number") throw new Error(data.error ?? `HTTP ${response.status}`);
+      const data = await readJsonOrThrow<Partial<SubagentSettingsResponse>>(response);
+      if (typeof data.maxConcurrent !== "number") throw new Error(`HTTP ${response.status}`);
       setMaxConcurrent(data.maxConcurrent);
     } catch (cause) {
-      setSettingsError(cause instanceof Error ? cause.message : String(cause));
+      setSettingsError(errorMessage(cause));
     }
   };
 
@@ -452,7 +463,7 @@ export function AgentsConfig({
       setReloadNeeded(false);
       onReloaded?.();
     } catch (cause) {
-      setSettingsError(cause instanceof Error ? cause.message : String(cause));
+      setSettingsError(errorMessage(cause));
     } finally {
       setReloading(false);
     }
@@ -539,14 +550,29 @@ export function AgentsConfig({
                 <ConfigDetailStack>
                   <ConfigDetailHeader>
                     <ConfigDetailHeaderInfo>
-                      {displayedScope && (
-                        <span className={`config-scope-tag${displayedScope === "project" ? " is-project" : ""}`}>
-                          {t(`agents.scope.${displayedScope}`)}
-                        </span>
+                      {/* A new profile chooses its scope where a saved one shows it. */}
+                      {creating ? (
+                        <ConfigSaveTarget
+                          value={targetScope}
+                          label={t("config.saveTo")}
+                          options={(["global", "project"] as const).map((scope) => ({
+                            value: scope,
+                            label: t(`agents.scope.${scope}`),
+                            disabled: saving,
+                          }))}
+                          path={displayedPath}
+                          onChange={setTargetScope}
+                        />
+                      ) : (
+                        <>
+                          {displayedScope && (
+                            <ConfigScopeTag scope={displayedScope}>{t(`agents.scope.${displayedScope}`)}</ConfigScopeTag>
+                          )}
+                          <span title={fullPath} className="config-detail-path">
+                            {displayedPath}
+                          </span>
+                        </>
                       )}
-                      <span title={fullPath} className="config-detail-path">
-                        {displayedPath}
-                      </span>
                     </ConfigDetailHeaderInfo>
                     <ConfigDetailActions>
                       {selected && (mode === "view" || mode === "edit") && <ConfigButton size="small" onClick={beginDuplicate} disabled={saving || toggling}>{t("agents.duplicate")}</ConfigButton>}
@@ -555,26 +581,8 @@ export function AgentsConfig({
                     </ConfigDetailActions>
                   </ConfigDetailHeader>
 
-                  {creating && (
-                    <Field label={t("agents.saveScope")}>
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 3, padding: 3, border: "1px solid var(--border)", borderRadius: 5, background: "var(--bg-panel)" }}>
-                        {(["global", "project"] as const).map((scope) => (
-                          <button
-                            key={scope}
-                            type="button"
-                            onClick={() => setTargetScope(scope)}
-                            disabled={saving}
-                            style={{ height: 28, border: "none", borderRadius: 4, background: targetScope === scope ? "var(--bg-selected)" : "transparent", color: targetScope === scope ? "var(--text)" : "var(--text-muted)", cursor: saving ? "default" : "pointer", fontSize: 11, fontWeight: targetScope === scope ? 600 : 400 }}
-                          >
-                            {t(`agents.scope.${scope}`)}
-                          </button>
-                        ))}
-                      </div>
-                    </Field>
-                  )}
-
                   <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1fr) minmax(0, 1fr)", gap: 12 }}>
-                    <Field label={t("agents.name")}>
+                    <ConfigField label={t("agents.name")}>
                       {creating ? (
                         <input aria-label={t("agents.name")} value={draft.name} disabled={disabled} onChange={(event) => update("name", event.target.value)} style={inputStyle} />
                       ) : (
@@ -582,35 +590,81 @@ export function AgentsConfig({
                           {draft.name}
                         </code>
                       )}
-                    </Field>
-                    <Field label={t("agents.displayName")}>
+                    </ConfigField>
+                    <ConfigField label={t("agents.displayName")}>
                       <input aria-label={t("agents.displayName")} value={draft.displayName} disabled={disabled} onChange={(event) => update("displayName", event.target.value)} style={controlStyle} />
-                    </Field>
+                    </ConfigField>
                   </div>
-                  <Field label={t("agents.description")}>
+                  <ConfigField label={t("agents.description")}>
                     <input aria-label={t("agents.description")} value={draft.description} disabled={disabled} onChange={(event) => update("description", event.target.value)} style={controlStyle} />
-                  </Field>
-                  <Field label={t("agents.prompt")}>
+                  </ConfigField>
+                  <ConfigField label={t("agents.prompt")}>
                     <textarea className="agents-system-prompt" aria-label={t("agents.prompt")} value={draft.systemPrompt} disabled={disabled} onChange={(event) => update("systemPrompt", event.target.value)} style={{ ...controlStyle, height: 195, minHeight: 195, maxHeight: "60vh", padding: 9, overflow: "auto", resize: disabled ? "none" : "vertical", lineHeight: 1.5 }} />
-                  </Field>
+                  </ConfigField>
 
-                  <Field label={t("agents.tools")}>
+                  <ConfigField label={t("agents.tools")}>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 16px" }}>
-                      {TOOL_OPTIONS.map((tool) => (
+                      {/* `powershell` gets a switch only when the profile names it, so it can be turned off. */}
+                      {[...TOOL_OPTIONS, ...draft.tools.filter((tool) => tool === "powershell")].map((tool) => (
                         <Toggle key={tool} label={tool} disabled={disabled} checked={draft.tools.includes(tool)} onChange={(checked) => update("tools", checked ? [...draft.tools, tool] : draft.tools.filter((item) => item !== tool))} />
                       ))}
                     </div>
-                  </Field>
+                  </ConfigField>
 
-                  <Field label={t("agents.resources")}>
+                  <ConfigField label={t("agents.resources")}>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 20px" }}>
                       <Toggle label={t("agents.loadSkills")} disabled={disabled} checked={draft.loadSkills} onChange={(checked) => update("loadSkills", checked)} />
                       <Toggle label={t("agents.loadExtensions")} disabled={disabled} checked={draft.loadExtensions} onChange={(checked) => update("loadExtensions", checked)} />
+                      {/* A chat-only child cannot start with MCP on; the switch still turns it off. */}
+                      <Toggle label={t("agents.mcp")} disabled={disabled || (chatOnlyDraft && draft.mcp !== "on")} checked={draft.mcp === "on"} onChange={(checked) => update("mcp", checked ? "on" : "off")} />
                     </div>
-                  </Field>
+                    {/* `skills:` and `extensions:` lists are edited in the profile file; show what they load. */}
+                    {draft.loadSkills && draft.skills !== undefined && (
+                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                        {draft.skills.length > 0
+                          ? t("agents.skillsOnly", { skills: draft.skills.join(", ") })
+                          : t("agents.skillsNone")}
+                      </span>
+                    )}
+                    {draft.loadExtensions && draft.extensions !== undefined && (
+                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                        {draft.extensions.length > 0
+                          ? t("agents.extensionsOnly", { extensions: draft.extensions.join(", ") })
+                          : t("agents.extensionsNone")}
+                      </span>
+                    )}
+                    {!disabled && chatOnlyDraft ? (
+                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4 }}>
+                        {t("agents.mcpChatOnly")}
+                      </span>
+                    ) : draft.mcp === "on" && (
+                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4 }}>
+                        {t("agents.mcpHint")}
+                      </span>
+                    )}
+                  </ConfigField>
+
+                  <ConfigField label={t("agents.codemode")}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <select
+                        aria-label={t("agents.codemode")}
+                        value={draft.codemode ?? "off"}
+                        disabled={disabled}
+                        onChange={(event) => update("codemode", event.target.value as EditableProfile["codemode"])}
+                        style={{ ...controlStyle, width: "auto", minWidth: 180, alignSelf: "flex-start" }}
+                      >
+                        <option value="inherit">{t("agents.codemode.inherit")}</option>
+                        <option value="on">{t("agents.codemode.on")}</option>
+                        <option value="off">{t("agents.codemode.off")}</option>
+                      </select>
+                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4 }}>
+                        {t("agents.codemodeHint")}
+                      </span>
+                    </div>
+                  </ConfigField>
 
                   <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.5fr) minmax(120px, 0.75fr) minmax(100px, 0.5fr)", gap: 12 }}>
-                    <Field label={t("agents.model")}>
+                    <ConfigField label={t("agents.model")}>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                         <ModelSelector
                           options={modelSelectorOptions}
@@ -618,23 +672,25 @@ export function AgentsConfig({
                           onChange={(provider, modelId) => update("model", `${provider}/${modelId}`)}
                           onClear={() => update("model", undefined)}
                           emptyLabel={modelsLoading ? t("agents.modelsLoading") : t("agents.inherit")}
-                          selectedLabel={draft.model && !selectedModelAvailable ? t("agents.modelUnavailable", { model: draft.model }) : undefined}
+                          selectedLabel={draft.model && !selectedModelAvailable
+                            ? t("agents.modelUnavailable", { model: draft.model })
+                            : draft.model !== draftModelBase ? draft.model : undefined}
                           disabled={disabled || modelsLoading || (modelOptions.length === 0 && !draft.model)}
                           ariaLabel={t("agents.model")}
                           variant="field"
                           placement="auto"
                         />
-                        {modelsError && <span style={{ color: "#ef4444", fontSize: 10 }}>{modelsError}</span>}
+                        {modelsError && <span style={{ color: "var(--danger)", fontSize: 10 }}>{modelsError}</span>}
                       </div>
-                    </Field>
-                    <Field label={t("agents.thinking")}>
+                    </ConfigField>
+                    <ConfigField label={t("agents.thinking")}>
                       <select aria-label={t("agents.thinking")} value={draft.thinking ?? ""} disabled={disabled} onChange={(event) => update("thinking", (event.target.value || undefined) as EditableProfile["thinking"])} style={controlStyle}>
                         {THINKING_OPTIONS.map((value) => <option key={value || "default"} value={value}>{value || t("agents.inherit")}</option>)}
                       </select>
-                    </Field>
-                    <Field label={t("agents.maxTurns")}>
+                    </ConfigField>
+                    <ConfigField label={t("agents.maxTurns")}>
                       <input aria-label={t("agents.maxTurns")} type="number" min={1} value={draft.maxTurns ?? ""} disabled={disabled} onChange={(event) => update("maxTurns", event.target.value ? Number(event.target.value) : undefined)} style={controlStyle} />
-                    </Field>
+                    </ConfigField>
                   </div>
 
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "10px 20px" }}>
@@ -646,7 +702,7 @@ export function AgentsConfig({
           </ConfigDetailStack>
         </ConfigDetail>
       </ConfigSplitView>
-      <ConfigFooter status={(settingsError || error) && <span role="alert" style={{ color: "#ef4444" }}>{settingsError || error}</span>}>
+      <ConfigFooter status={(settingsError || error) && <span role="alert" style={{ color: "var(--danger)" }}>{settingsError || error}</span>}>
         {editing && (
           <ConfigButton
             variant="primary"

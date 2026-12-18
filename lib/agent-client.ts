@@ -7,17 +7,28 @@
 // Call sites previously repeated the same 5-line fetch block 13× in
 // hooks/useAgentSession.ts. This helper collapses that down to one line.
 
+import { missingCwdFromBody } from "./missing-cwd";
+
 export class AgentCommandError extends Error {
   constructor(
     message: string,
     public readonly status: number,
     public readonly code?: string,
     public readonly accepted?: boolean,
+    /** The session's folder, when the refusal is that it no longer exists (#1422). */
+    public readonly missingCwd?: string,
   ) {
     super(message);
     this.name = "AgentCommandError";
   }
 }
+
+/**
+ * A command refused for an extension's error that pi's runner already reported as an
+ * `extension_error` event (a `user_bash` handler that threw): the page shows that event's
+ * notice, so the refusal adds none.
+ */
+export const EXTENSION_REPORTED_CODE = "extension_reported";
 
 export function isPromptRejectedError(error: unknown): error is AgentCommandError {
   return error instanceof AgentCommandError
@@ -25,17 +36,26 @@ export function isPromptRejectedError(error: unknown): error is AgentCommandErro
     && error.accepted === false;
 }
 
+/**
+ * GET /api/agent/[id] without the system prompt, for status reads: the usage read after each
+ * reply and on every stream connect, the settle and reconcile polls. None of them shows the
+ * prompt, and it is nearly all of the reply (context files, skills, tool notes: hundreds of KB
+ * in a large project), fetched again after every model call (#1302).
+ */
+export function agentStatusUrl(sessionId: string): string {
+  return `/api/agent/${encodeURIComponent(sessionId)}?systemPrompt=0`;
+}
+
 export async function sendAgentCommand<T = unknown>(
   sessionId: string,
   command: Record<string, unknown>,
-  options?: { signal?: AbortSignal; timeoutMs?: number },
+  options?: { signal?: AbortSignal },
 ): Promise<T> {
-  const signal = options?.signal ?? (options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined);
   const res = await fetch(`/api/agent/${encodeURIComponent(sessionId)}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(command),
-    signal,
+    signal: options?.signal,
   });
   const body = (await res.json().catch(() => ({}))) as {
     success?: boolean;
@@ -44,14 +64,17 @@ export async function sendAgentCommand<T = unknown>(
     code?: string;
     accepted?: boolean;
   };
-  // Body consumption can be aborted after the headers arrived.
-  signal?.throwIfAborted();
-  if (!res.ok || body?.error || body?.success !== true) {
+  // A proxy can answer 200 with HTML, truncated JSON, or an unrelated object.
+  // Neither that nor an aborted body read acknowledges a mutation.
+  options?.signal?.throwIfAborted();
+  if (!res.ok || body?.success !== true || body.error != null || body.accepted === false || body.code === "prompt_rejected") {
     throw new AgentCommandError(
-      body?.error ?? (res.ok ? "Command acknowledgement missing. Check the session before retrying." : `HTTP ${res.status}`),
+      typeof body?.error === "string" && body.error ? body.error
+        : res.ok ? "Command acknowledgement missing. Check the session before retrying." : `HTTP ${res.status}`,
       res.status,
       body?.code,
-      body?.accepted,
+      body?.success === true ? undefined : body?.accepted,
+      missingCwdFromBody(body) ?? undefined,
     );
   }
   return body.data as T;

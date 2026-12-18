@@ -1,0 +1,106 @@
+import { normalize, resolve } from "node:path";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "./types";
+import { refusal } from "./errors";
+import {
+  buildRemoteWorkspaceKey, createRemoteBashOperations, isRemoteAnchorDir,
+  parseRemoteWorkspaceData, parseSshCommand, readRemoteWorkspaceSidecar,
+  remoteAnchorDir, remoteWorkspaceSessionSeeds, REMOTE_SESSION_STATE_ENTRY_TYPE,
+  REMOTE_WORKSPACE_ENTRY_TYPE, type RemoteWorkspace,
+} from "./remote-workspace";
+import { looksLikeRemotePath } from "./remote-workspace-key";
+import { resolvesToRemoteStorage } from "./remote-storage";
+
+function invalid(): never {
+  throw refusal("Missing or inconsistent SSH workspace metadata. Reopen the workspace from the SSH picker.", 409);
+}
+
+/** Metadata is a routing decision, not just a label. Cross-check the SSH destination too. */
+export function checkedRemote(value: unknown): RemoteWorkspace {
+  const remote = parseRemoteWorkspaceData(value);
+  if (!remote || !remote.cwd.startsWith("/") || remote.cwd.includes("\0")) return invalid();
+  const target = parseSshCommand(remote.command);
+  if (!target || buildRemoteWorkspaceKey(target.host, target.port, target.username, remote.cwd) !== remote.workspaceKey
+    || target.host.toLowerCase() !== remote.host.toLowerCase()) return invalid();
+  return remote;
+}
+
+export function remoteForAnchor(cwd: string): RemoteWorkspace | undefined {
+  const path = resolve(cwd);
+  if (!isRemoteAnchorDir(path)) {
+    if (looksLikeRemotePath(cwd) || looksLikeRemotePath(path) || resolvesToRemoteStorage(cwd)) return invalid();
+    return undefined;
+  }
+  const remote = checkedRemote(readRemoteWorkspaceSidecar(path));
+  if (remoteAnchorDir(remote.workspaceKey) !== path) return invalid();
+  return { ...remote, anchorDir: path };
+}
+
+export function newSessionWorkspace(requested: unknown, input?: unknown) {
+  const explicit = input === undefined ? undefined : checkedRemote(input);
+  const cwd = explicit ? remoteAnchorDir(explicit.workspaceKey) : requested;
+  if (!cwd || typeof cwd !== "string") throw refusal("cwd is required", 400);
+  if (explicit && requested !== undefined && requested !== explicit.workspaceKey && requested !== cwd) return invalid();
+  // /remote/validate writes the authoritative record. Never take an anchor path or
+  // a replacement SSH command from a browser request.
+  const remote = remoteForAnchor(cwd);
+  if (explicit && (!remote || remote.workspaceKey !== explicit.workspaceKey || remote.command !== explicit.command)) return invalid();
+  return { cwd: remote?.anchorDir ?? cwd, remote };
+}
+
+function latest(entries: readonly SessionEntry[], type: string) {
+  return entries.findLast((entry) => entry.type === "custom" && entry.customType === type);
+}
+
+export function remoteFromEntries(entries: readonly SessionEntry[]) {
+  const entry = latest(entries, REMOTE_WORKSPACE_ENTRY_TYPE);
+  return entry?.type === "custom" ? checkedRemote(entry.data) : undefined;
+}
+
+export function remoteSessionState(entries: readonly SessionEntry[]) {
+  const entry = latest(entries, REMOTE_SESSION_STATE_ENTRY_TYPE);
+  return entry?.type === "custom" ? entry : undefined;
+}
+
+/** Called before the resource loader or any session_start hook. Also covers a
+ * branch/fork that predates one or both seeds, and an unflushed tool rebuild. */
+export function seedRemoteSession(
+  manager: SessionManager, requested?: RemoteWorkspace, carriedState?: ReturnType<typeof remoteSessionState>,
+) {
+  const cwd = manager.getCwd();
+  const entries = manager.getEntries();
+  const stored = remoteFromEntries(entries);
+  const state = remoteSessionState(entries);
+  const remote = stored ?? (requested ? checkedRemote(requested) : remoteForAnchor(cwd));
+  if (!remote) {
+    if (state) return invalid();
+    return undefined;
+  }
+  if (remoteAnchorDir(remote.workspaceKey) !== normalize(cwd)
+    || (requested && (requested.workspaceKey !== remote.workspaceKey || requested.command !== remote.command))) return invalid();
+  // session_start can reconnect before the first tool call. Check the saved
+  // destination before letting the extension read it, not just at dispatch.
+  const data = (state ?? carriedState)?.data as { command?: unknown } | null;
+  if (data?.command !== undefined && data.command !== remote.command) return invalid();
+  for (const seed of remoteWorkspaceSessionSeeds(remote)) {
+    const isWorkspace = seed.customType === REMOTE_WORKSPACE_ENTRY_TYPE;
+    if (isWorkspace ? !stored : !state) {
+      manager.appendCustomEntry(seed.customType, !isWorkspace && carriedState ? carriedState.data : seed.data);
+    }
+  }
+  return remote;
+}
+
+/** A disconnect or routing opt-out never means "use the server instead". */
+export function remoteSessionOperations(remote: RemoteWorkspace, entries: readonly SessionEntry[]) {
+  const state = remoteSessionState(entries)?.data as Partial<{
+    command: string; connected: boolean; routeRemoteTools: boolean; cwd: string;
+  }> | undefined;
+  if (!state || state.connected !== true || state.routeRemoteTools !== true
+    || typeof state.cwd !== "string" || !state.cwd.startsWith("/") || state.cwd.includes("\0")) {
+    throw refusal("SSH workspace is disconnected or remote routing is disabled.", 409);
+  }
+  const target = parseSshCommand(remote.command);
+  if (!target || (state.command !== undefined && state.command !== remote.command)) return invalid();
+  return createRemoteBashOperations(target, state.cwd);
+}

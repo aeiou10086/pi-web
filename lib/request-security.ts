@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { readRegularFileText } from "./regular-file";
 
 function normalizeHostname(value: string): string {
   const unbracketed = value.startsWith("[") && value.endsWith("]")
@@ -47,48 +47,29 @@ function isLoopbackHostname(hostname: string): boolean {
   return hostname === "localhost" || hostname.endsWith(".localhost");
 }
 
-/**
- * Runtime-updatable allowed hosts.
- *
- * `PI_WEB_ALLOWED_HOSTS` is read once at process start, so changing it required
- * a full restart. Operators (and the agent running *inside* this server) can
- * instead append hosts to a plain-text file to take effect within seconds,
- * without restarting the process they are talking through.
- */
-function agentDir(): string {
-  const envDir = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (envDir) {
-    return envDir.startsWith("~") ? join(homedir(), envDir.slice(1)) : envDir;
-  }
-  return join(homedir(), ".pi", "agent");
-}
-
 function allowedHostsFilePath(): string {
-  return process.env.PI_WEB_ALLOWED_HOSTS_FILE?.trim() || join(agentDir(), "pi-web-allowed-hosts");
+  const override = process.env.PI_WEB_ALLOWED_HOSTS_FILE?.trim();
+  if (override) return resolve(override);
+  const dir = process.env.PI_CODING_AGENT_DIR?.trim() || "~/.pi/agent";
+  const base = dir === "~" || dir.startsWith("~/") ? join(homedir(), dir.slice(1)) : dir;
+  return resolve(base, "pi-web-allowed-hosts");
 }
 
-declare global {
-  var __piWebAllowedHostsFileCache: { hosts: string[]; expiresAt: number } | undefined;
-}
+let hostsCache: { path: string; expiresAt: number; hosts: string[] } | undefined;
 
-const ALLOWED_HOSTS_FILE_TTL_MS = 5_000;
-
-/** One hostname per line; `#` starts a comment. Absent file = no extra hosts. */
+// A short negative cache also bounds reads on installations without a file.
 function allowedHostsFromFile(): string[] {
+  const path = allowedHostsFilePath();
   const now = Date.now();
-  const cached = globalThis.__piWebAllowedHostsFileCache;
-  if (cached && cached.expiresAt > now) return cached.hosts;
+  if (hostsCache?.path === path && now < hostsCache.expiresAt) return hostsCache.hosts;
   let hosts: string[] = [];
   try {
-    const content = readFileSync(allowedHostsFilePath(), "utf8");
-    hosts = content
-      .split(/\r?\n/)
-      .map((line) => line.split("#", 1)[0]?.trim() ?? "")
-      .filter((line) => line.length > 0);
+    const text = readRegularFileText(path, 64 * 1024);
+    if (text) hosts = text.split(/\r?\n/).map((line) => line.split("#", 1)[0].trim()).filter(Boolean);
   } catch {
-    // No runtime hosts file yet — ignore.
+    // An unreadable or invalid file grants no hosts, including previously cached ones.
   }
-  globalThis.__piWebAllowedHostsFileCache = { hosts, expiresAt: now + ALLOWED_HOSTS_FILE_TTL_MS };
+  hostsCache = { path, hosts, expiresAt: now + 5_000 };
   return hosts;
 }
 
@@ -114,7 +95,27 @@ function getRequestOrigin(request: Request): string | null {
   return host ? canonicalOrigin(`${requestUrl.protocol}//${host}`) : null;
 }
 
-function isUserInitiatedSessionExportNavigation(request: Request): boolean {
+function isPdfFileReadUrl(url: URL): boolean {
+  if (!url.pathname.startsWith("/api/files/") || url.searchParams.get("type") !== "read") return false;
+  const lastSegment = url.pathname.slice(url.pathname.lastIndexOf("/") + 1);
+  try {
+    return decodeURIComponent(lastSegment).toLowerCase().endsWith(".pdf");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A top-level GET the user clicked can arrive marked cross-site with no Origin
+ * when the page holding the link has an opaque origin: a PWA's own window
+ * opening the session export, or Android Chrome's `data:` placeholder for a PDF
+ * it will not render in the viewer's iframe (#1298). Only routes with no side
+ * effect whose response cannot run script in the Pi Web origin qualify: the
+ * export page (framing denied) and `type=read` of a `.pdf`, which the route
+ * always serves as `application/pdf` with nosniff. The opening page cannot
+ * read either response.
+ */
+function isUserInitiatedDocumentNavigation(request: Request): boolean {
   if (
     request.method !== "GET"
     || request.headers.get("sec-fetch-mode") !== "navigate"
@@ -125,7 +126,8 @@ function isUserInitiatedSessionExportNavigation(request: Request): boolean {
   }
 
   try {
-    return /^\/api\/sessions\/[^/]+\/export$/.test(new URL(request.url).pathname);
+    const url = new URL(request.url);
+    return /^\/api\/sessions\/[^/]+\/export$/.test(url.pathname) || isPdfFileReadUrl(url);
   } catch {
     return false;
   }
@@ -199,7 +201,7 @@ export function isApiRequestAllowed(
   configuredHostnames = configuredHostnamesFromEnvironment(),
 ): boolean {
   if (!isApiRequestHostAllowed(request, configuredHostnames)) return false;
-  if (isUserInitiatedSessionExportNavigation(request)) return true;
+  if (isUserInitiatedDocumentNavigation(request)) return true;
   return !shouldCheckApiRequestOrigin(request) || isApiRequestOriginAllowed(request);
 }
 

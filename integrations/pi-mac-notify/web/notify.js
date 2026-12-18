@@ -1,4 +1,4 @@
-// Pi Web (Pi SDK 0.87.1, RPC). Submission does not guarantee visibility.
+// Pi Web (Pi SDK 0.87.1 RPC or 1.10 managed Web TUI). Submission does not guarantee visibility.
 import { spawn as nodeSpawn } from 'node:child_process';
 
 export const NOTIFICATION_SCRIPT = `on run argv
@@ -61,6 +61,10 @@ export function createNativeSender(options = {}) {
 
 export function createWebNotifier(pi, options = {}) {
   const send = options.send ?? createNativeSender();
+  // Pi Web now exposes the TUI extension API, but user input still has
+  // source "rpc". Never treat a terminal TUI alone as a Web session.
+  const role = options.role ?? process.env.PIWEB_ROLE;
+  const managed = role === 'prod' || role === 'staging';
   let enabled = true;
   let task;
   let attempts = 0;
@@ -96,7 +100,7 @@ export function createWebNotifier(pi, options = {}) {
     } catch { t.unsafe = true; }
   }
   function isWeb(ctx) {
-    try { return ctx.mode === 'rpc'; } catch { return false; }
+    try { return ctx.mode === 'rpc' || (managed && ctx.mode === 'tui'); } catch { return false; }
   }
 
   // Retain only sticky failure/eligibility flags and bounded tool IDs, never
@@ -218,14 +222,15 @@ export function createWebNotifier(pi, options = {}) {
     task.boundaryOK = event.outcome === 'completed' && event.continue === false &&
       Array.isArray(event.context?.pendingMessages) && event.context.pendingMessages.length === 0;
   });
-  pi.on('agent_settled', async (_event, ctx) => {
+  pi.on('agent_settled', async (event, ctx) => {
     if (!task) return;
     const t = task;
     task = undefined; // Consume synchronously before checks/await: no retries.
     let eligible = false;
     try {
       captureSignal(t, ctx);
-      eligible = enabled && isWeb(ctx) && t.started && t.ended && t.boundaryOK &&
+      eligible = enabled && isWeb(ctx) && (event.aborted === false ||
+        (ctx.mode === 'rpc' && event.aborted === undefined)) && t.started && t.ended && t.boundaryOK &&
         !t.cancelled && !t.failed && !t.unsafe && t.signals.size > 0 &&
         [...t.tools.values()].every(completed => completed === true) &&
         [...t.signals.keys()].every(signal => signal.aborted === false) &&
@@ -248,6 +253,6 @@ export function createWebNotifier(pi, options = {}) {
   };
 }
 
-export default function piWebNotify0871(pi) {
+export default function piWebNotify(pi) {
   return createWebNotifier(pi);
 }

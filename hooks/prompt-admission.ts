@@ -1,49 +1,58 @@
-// One browser prompt, not one session. POST dispatch is not admission: HTTP
-// requests can overtake one another before the server's admission lock.
+// The server serializes admission in *arrival* order. Even fetches started in
+// the same task can arrive in the opposite order. Keep one gate per turn.
+export const PROMPT_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 5_000;
 const PROBE_INTERVAL_MS = 250;
-const INSERT_TIMEOUT_MS = 60_000;
 
 type Insert = {
-  send: (sid: string) => Promise<boolean>;
+  send: (signal: AbortSignal) => Promise<"accepted" | "rejected" | "unknown">;
   restore: () => void;
   finish: () => void;
 };
 
 export class PromptAdmission {
   private cancelOriginal?: () => void;
-  private sid?: string;
-  private accepted = false;
+  private accepted: boolean;
   private observed = false;
   private unknown = false;
   private closed = false;
-  private inserting = false;
-  private inserts: Insert[] = [];
-  private wakeStop?: () => void;
+  private stopped = false;
+  private waiting: Insert[] = [];
+  private inserting?: AbortController;
   private stopController?: AbortController;
+  private wakeStop?: () => void;
 
-  constructor(cancelOriginal: () => void) {
+  // A resumed turn has no local original to wait for.
+  constructor(cancelOriginal?: () => void) {
     this.cancelOriginal = cancelOriginal;
+    this.accepted = !cancelOriginal;
   }
 
   get preparing() { return !!this.cancelOriginal; }
   get awaitingAdmission() { return !this.closed && !this.accepted && !this.observed && !this.unknown; }
+  get ended() { return this.closed; }
+  get stopConfirmed() { return this.stopped; }
 
-  dispatch(sid: string) {
-    this.sid = sid;
+  confirmStop() {
+    this.stopped = true;
+    this.close();
+  }
+
+  dispatch() {
     this.cancelOriginal = undefined;
   }
 
-  // A start event also wakes Stop when the HTTP response is stuck. Only
-  // successful admission releases inserts; never replay an ambiguous POST.
+  // A live turn is enough to target Stop, never to release inserts.
   observeStart() {
-    if (!this.sid || this.closed) return;
+    if (this.closed || this.preparing) return;
     this.observed = true;
-    this.wakeStop?.();
+    // An early HTTP ACK can put an insert in flight before agent_start.
+    // Its own ACK, not this start, is what must release Stop then.
+    if (!this.inserting) this.wakeStop?.();
   }
 
   accept() {
-    if (this.closed) return;
+    if (this.closed || this.unknown) return;
     this.accepted = true;
     this.wakeStop?.();
     void this.drain();
@@ -56,97 +65,106 @@ export class PromptAdmission {
 
   close() {
     this.closed = true;
-    this.stopController?.abort();
     this.wakeStop?.();
+    this.inserting?.abort();
     this.restoreWaiting();
     const cancel = this.cancelOriginal;
     this.cancelOriginal = undefined;
     cancel?.();
   }
 
+  // A terminal SSE event can precede Stop's reply with the recalled queue.
+  // Only supersession/teardown (or the deadline) abandons that reply too.
+  dispose() {
+    this.close();
+    this.stopController?.abort();
+  }
+
   enqueue(send: Insert["send"], restore: Insert["restore"]): Promise<void> {
-    if (this.closed || this.unknown) {
+    if (this.closed || this.unknown || this.stopController) {
       restore();
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      const timer = setTimeout(() => this.restoreWaiting(), INSERT_TIMEOUT_MS);
-      this.inserts.push({ send, restore, finish: () => { clearTimeout(timer); resolve(); } });
+      const timer = setTimeout(() => this.restoreWaiting(), PROMPT_TIMEOUT_MS);
+      this.waiting.push({ send, restore, finish: () => { clearTimeout(timer); resolve(); } });
       void this.drain();
     });
   }
 
-  private restoreWaiting() {
-    // restoreSubmission prepends to any newer draft.
-    for (const item of this.inserts.splice(0).reverse()) {
+  restoreWaiting() {
+    // restoreSubmission prepends to newer text, including a newer draft.
+    for (const item of this.waiting.splice(0).reverse()) {
       item.restore();
       item.finish();
     }
   }
 
   private async drain() {
-    if (!this.accepted || !this.sid || this.inserting) return;
-    this.inserting = true;
-    try {
-      while (this.inserts.length) {
-        const item = this.inserts.shift()!;
-        try {
-          if (!await item.send(this.sid)) this.restoreWaiting();
-        } finally {
-          item.finish();
+    if (!this.accepted || this.inserting) return;
+    while (this.waiting.length) {
+      const item = this.waiting.shift()!;
+      const controller = new AbortController();
+      this.inserting = controller;
+      const timer = setTimeout(() => controller.abort(), PROMPT_TIMEOUT_MS);
+      try {
+        const result = await item.send(controller.signal);
+        if (result !== "accepted") {
+          if (result === "unknown") this.unknown = true;
+          this.restoreWaiting();
+          item.restore();
         }
+      } finally {
+        clearTimeout(timer);
+        this.inserting = undefined;
+        this.wakeStop?.();
+        item.finish();
       }
-    } finally {
-      this.inserting = false;
     }
   }
 
-  // An idle sample before admission proves nothing. Race positive evidence
-  // against acknowledgement, teardown and a deadline (including a hung GET).
-  async stop(sid: string, abort: (signal: AbortSignal) => Promise<void>) {
-    if (this.closed || this.sid !== sid || this.stopController) return;
+  async stop<T>(statusUrl: string, abort: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    if (this.closed || this.stopController) return;
     this.restoreWaiting();
     const controller = new AbortController();
     this.stopController = controller;
     const { signal } = controller;
-    const ready = new Promise<void>((resolve) => { this.wakeStop = resolve; });
-    let timer: ReturnType<typeof setTimeout>;
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Stop not confirmed. Check the current turn before trying again.")), STOP_TIMEOUT_MS);
+    const cancelled = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
+    const timer = setTimeout(() => {
+      controller.abort(new Error("Stop not confirmed. Check the current turn before trying again."));
+      this.inserting?.abort();
+    }, STOP_TIMEOUT_MS);
     try {
-      if (!this.accepted && !this.observed) {
-        await Promise.race([ready, this.probe(sid, signal), deadline]);
+      if (this.inserting || (!this.accepted && !this.observed)) {
+        const ready = new Promise<void>((resolve) => { this.wakeStop = resolve; });
+        if (!this.accepted && !this.observed) void this.probe(statusUrl, signal);
+        await Promise.race([ready, cancelled]);
       }
-      // The signal reaches fetch itself: a timed-out POST must not sit in
-      // the browser's connection queue and abort a later turn.
-      if (!this.closed) await Promise.race([abort(signal), deadline]);
-    } catch (error) {
-      if (!this.closed) throw error;
+      // A late admission/probe must not issue an abort after the deadline.
+      signal.throwIfAborted();
+      if (!this.closed) return await Promise.race([abort(signal), cancelled]);
     } finally {
-      clearTimeout(timer!);
+      clearTimeout(timer);
       this.stopController = undefined;
       this.wakeStop = undefined;
       controller.abort();
     }
   }
 
-  private async probe(sid: string, signal: AbortSignal) {
+  private async probe(url: string, signal: AbortSignal) {
     while (!signal.aborted && !this.closed && !this.accepted && !this.observed) {
       await new Promise((resolve) => setTimeout(resolve, PROBE_INTERVAL_MS));
       if (signal.aborted || this.closed || this.accepted || this.observed) return;
       try {
-        const res = await fetch(`/api/agent/${encodeURIComponent(sid)}`, { signal, cache: "no-store" });
+        const res = await fetch(url, { signal, cache: "no-store" });
         if (!res.ok) continue;
-        const { running, state } = await res.json();
-        // isPromptRunning also covers SDK preflight before a run exists;
-        // aborting at that point can succeed without stopping the prompt.
-        if (!signal.aborted && running && state?.isStreaming) {
-          this.observed = true;
-          return;
-        }
+        const data = await res.json();
+        // isPromptRunning alone includes preflight, before an abort can work.
+        if (!signal.aborted && data?.running === true && data.state?.isStreaming === true) this.observeStart();
       } catch {
-        // The POST or SSE can still acknowledge this prompt.
+        // HTTP admission or an agent_start can still wake Stop.
       }
     }
   }

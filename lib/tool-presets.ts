@@ -2,6 +2,8 @@ export interface ToolEntry {
   name: string;
   description: string;
   active: boolean;
+  /** Active, but left out of requests: the model calls it only from codemode scripts. */
+  declarationHidden?: boolean;
   parameters?: Record<string, unknown>;
   promptGuidelines?: string[];
 }
@@ -23,6 +25,8 @@ export const PRESET_NONE: string[] = [];
 export const PRESET_READ_ONLY: string[] = ["read", "grep", "find", "ls"];
 export const PRESET_DEFAULT: string[] = ["read", "bash", "edit", "write"];
 export const PRESET_FULL: string[] = ["bash", "read", "edit", "write", "grep", "find", "ls"];
+/** The built-in tools Settings › General switches in the global defaultTools; `bash` is the active shell. */
+export const SETTINGS_BUILTIN_TOOLS: readonly string[] = ["read", "grep", "find", "ls", "edit", "write", "bash"];
 
 const BUILTIN_TOOL_NAMES = new Set([...PRESET_FULL, "powershell"]);
 

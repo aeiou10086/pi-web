@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { createTerminalWriter, terminalRequest } from "../lib/terminal-client.ts";
+import { createTerminalWriter, terminalRequest, verifyTerminalAttachment } from "../lib/terminal-client.ts";
+
+test("a remote tab never attaches to a local or different workspace PTY", () => {
+  const id = "a".repeat(32);
+  const cwd = "/synthetic/remote-workspaces/0123456789abcdef";
+  verifyTerminalAttachment({ id }, id, false);
+  verifyTerminalAttachment({ id, remote: true }, id, true);
+  verifyTerminalAttachment({ id, remote: true, cwd }, id, true, cwd);
+  for (const reply of [{ id }, { id, cwd }, { id, remote: false, cwd }, { id, remote: true, cwd: "/elsewhere" },
+    { id: "other", remote: true, cwd }]) {
+    assert.throws(() => verifyTerminalAttachment(reply, id, true, cwd), /different workspace/);
+  }
+  assert.throws(() => verifyTerminalAttachment({ id, remote: true }, id, false), /different workspace/);
+});
 
 test("terminal errors preserve server diagnostics and explain non-JSON responses", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch");

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended 2026-10-02: why a switch cannot move is visible text, not a
+tooltip (see "Chrome is a tooltip").
 
 ## Context
 
@@ -69,7 +70,10 @@ when the patterns resolve to nothing, so "disable everything" silently means
 - `prune` is the one operation that deletes unmatched entries. Every other one
   preserves them because an entry usually goes unmatched for a reversible
   reason; a provider that renamed its models is not reversible, so the panel
-  offers this explicitly instead of making the user clear the whole scope.
+  offers this explicitly instead of making the user clear the whole scope. A
+  signed-out provider's entries are unmatched too and go with it: keeping them
+  (#1427) left a provider removed for good with entries nothing in the panel
+  could delete.
 - `resync` runs after a models.json save, because a pattern's meaning depends
   on the catalog that just moved. It rewrites renamed models and providers, cuts
   back entries whose provider prefix no longer scopes them, and re-asserts the
@@ -134,6 +138,14 @@ question the sentence did not — where the panel just wrote. The path comes fro
 the route (`settingsPath`), because only the server knows the agent directory
 and whether a project file shadows it, and it is the part that truncates: the
 key and the counts never shrink.
+
+> **Update (2026-10-02).** Reversed for why a switch cannot move: a `title`
+> never shows on a touch screen, and Settings shows why a control is
+> unavailable as visible text everywhere (`docs/agents/settings-ui.md`). The
+> models.json provider switch's reason, a missing provider included, is a note
+> under its detail header, and a built-in provider's rows and Disable all point
+> at the section's scope and last-model notes, each through
+> `aria-describedby`. The banner is unchanged.
 
 ## Consequences
 

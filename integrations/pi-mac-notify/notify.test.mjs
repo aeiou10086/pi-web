@@ -47,7 +47,7 @@ function fixture(rpc, mode, role) {
     emit('agent_end', { messages: [message] });
     emit('agent_before_settle', { outcome: 'completed', continue: false, context: { pendingMessages: [] } });
   }
-  return { session, pi, start, end, emit, calls, controller };
+  return { session, pi, start, end, emit, calls, controller, ctx };
 }
 
 for (const rpc of [true, false]) {
@@ -110,5 +110,140 @@ test('Web TUI requires managed role, RPC input and explicit non-aborted settleme
     emit('input', { source: 'interactive', text: 'not web' });
     emit('agent_start'); end(); await emit('agent_settled', { aborted: false });
     assert.equal(calls.length, count);
+  }
+});
+
+// SDK 1.10 extension events only: no session-level auto_retry_* or willRetry.
+const error = { role: 'assistant', stopReason: 'error', content: [], errorMessage: '请求受限' };
+const answer = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] };
+const omitted = { sourceEntry: { type: 'message', id: 'first', message: error }, messages: [] };
+const completed = { outcome: 'completed', continue: false, context: { pendingMessages: [] } };
+
+function retryFixture() {
+  const f = fixture(true, 'tui', 'staging');
+  let messages = [];
+  function append(message) {
+    f.emit('message_end', { message });
+    messages.push(message);
+  }
+  f.start();
+  append({ role: 'user' });
+  function loop(message, id = 'first', contextEntries = [], queuedUsers = 0) {
+    if (!f.ctx.signal) {
+      f.ctx.signal = new AbortController().signal;
+      f.emit('agent_start');
+    }
+    for (let i = 0; i < queuedUsers; i++) append({ role: 'user' });
+    const outcome = message.stopReason === 'error' ? 'error' : 'completed';
+    append(message);
+    f.emit('turn_end', { message, outcome, messageEntryId: id, toolResults: [], context: { contextEntries } });
+    f.emit('agent_end', { messages });
+    messages = [];
+    f.ctx.signal = undefined;
+  }
+  return { ...f, loop, append };
+}
+
+test('Web: omitted empty error → fresh loop → notify once at final settlement', async () => {
+  const { loop, emit, calls, session } = retryFixture();
+  loop(error);
+  loop(answer, 'second', [omitted]);
+  emit('agent_before_settle', completed);
+  assert.equal(calls.length, 0);
+  session.name = '重试';
+  await Promise.all([emit('agent_settled', { aborted: false }), emit('agent_settled', { aborted: false })]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, 'Pi Web · 重试']);
+  assert.match(web.NOTIFICATION_SCRIPT, /display notification "任务已完成"/);
+});
+
+test('Web: only delivered RPC steers can update the same task during backoff', async () => {
+  for (const [behavior, users, expected] of [
+    ['steer', 1, 1], ['steer', 0, 0], ['steer', 2, 0], ['followUp', 1, 0], [undefined, 1, 0],
+  ]) {
+    const { loop, emit, calls } = retryFixture();
+    loop(error);
+    if (behavior) emit('input', { source: 'rpc', text: 'update', streamingBehavior: behavior });
+    loop(answer, 'second', [omitted], users);
+    emit('agent_before_settle', completed);
+    await emit('agent_settled', { aborted: false });
+    assert.equal(calls.length, expected, `${behavior} → ${users} user messages`);
+  }
+});
+
+test('Web: each retry must omit its own preceding failure', async () => {
+  const second = { ...omitted, sourceEntry: { ...omitted.sourceEntry, id: 'second' } };
+  for (const entries of [[omitted, second], [omitted]]) {
+    const { loop, emit, calls } = retryFixture();
+    loop(error);
+    loop(error, 'second', [omitted]);
+    loop(answer, 'third', entries);
+    emit('agent_before_settle', completed);
+    await emit('agent_settled', { aborted: false });
+    assert.equal(calls.length, entries.includes(second) ? 1 : 0);
+  }
+});
+
+test('Web: completed toolUse before an empty error is not partial output from the failed turn', async () => {
+  for (const isError of [false, true]) {
+    const { append, loop, emit, calls } = retryFixture();
+    const message = { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'a' }] };
+    const result = { role: 'toolResult', toolCallId: 'a', isError };
+    emit('message_update', { message });
+    append(message);
+    emit('tool_execution_start', { toolCallId: 'a' });
+    emit('tool_execution_end', { toolCallId: 'a', isError });
+    append(result);
+    emit('turn_end', { message, outcome: 'completed', messageEntryId: 'tool', toolResults: [result] });
+    loop(error);
+    loop(answer, 'second', [omitted]);
+    emit('agent_before_settle', completed);
+    await emit('agent_settled', { aborted: false });
+    assert.equal(calls.length, isError ? 0 : 1);
+  }
+});
+
+test('Web: cancellation during backoff or exhausted retry never notifies', async () => {
+  for (const aborted of [true, false]) {
+    const { loop, emit, calls } = retryFixture();
+    loop(error);
+    if (!aborted) {
+      loop(error, 'second', [omitted]);
+      emit('agent_before_settle', { ...completed, outcome: 'error' });
+    }
+    await emit('agent_settled', { aborted });
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('Web: later success cannot erase partial output, tool issues or uncertain recovery', async () => {
+  for (const scenario of ['partial', 'streamed', 'open tool', 'old abort', 'overlap',
+    'no entry', 'not omitted', 'no boundary', 'pending', 'length', 'aborted']) {
+    const { loop, emit, calls, controller } = retryFixture();
+    if (scenario === 'streamed') emit('message_update', { message: answer });
+    if (scenario === 'open tool') emit('tool_execution_start', { toolCallId: 'a' });
+    loop(scenario === 'partial' ? { ...error, content: answer.content } : error);
+    if (scenario === 'old abort') controller.abort();
+    if (scenario === 'overlap') emit('input', { source: 'rpc', text: 'another task' });
+    const entries = scenario === 'no entry' ? [] : scenario === 'not omitted' ? [{ ...omitted, messages: [error] }] : [omitted];
+    loop(scenario === 'length' ? { ...answer, stopReason: 'length' } : answer, 'second', entries);
+    if (scenario !== 'no boundary') emit('agent_before_settle', scenario === 'pending'
+      ? { ...completed, context: { pendingMessages: [{}] } } : completed);
+    await emit('agent_settled', { aborted: scenario === 'aborted' });
+    assert.equal(calls.length, 0, scenario);
+  }
+});
+
+test('Web: a non-plain steer must also be delivered before announcing completion', async () => {
+  for (const text of ['', '/change', '!change']) {
+    for (const users of [0, 1]) {
+      const { loop, emit, calls } = retryFixture();
+      loop(error);
+      emit('input', { source: 'rpc', text, streamingBehavior: 'steer' });
+      loop(answer, 'second', [omitted], users);
+      emit('agent_before_settle', completed);
+      await emit('agent_settled', { aborted: false });
+      assert.equal(calls.length, users);
+    }
   }
 });

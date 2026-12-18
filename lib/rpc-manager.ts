@@ -1,3 +1,4 @@
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAgentSessionFromServices, createAgentSessionServices, createEventBus, CURRENT_SESSION_VERSION, getAgentDir, initTheme, SessionManager, SettingsManager, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
@@ -14,7 +15,7 @@ import {
 import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, readSessionHeader, resolveSessionPath } from "./session-reader";
 import { realPathOrResolved } from "./paths";
 import { confirmedSshRestoreSeed, remoteSessionState, seedRemoteSession } from "./remote-session";
-import { remoteToolNames, remoteToolOptions, SSH_TOOLS } from "./remote-agent-tools";
+import { remoteToolOptions } from "./remote-agent-tools";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { notifySessionComplete } from "./web-push";
 import { sendFeishuCompletionNotification } from "./feishu-outbound";
@@ -838,14 +839,20 @@ export async function startRpcSession(
   const isSideChat = hasSideMetadata(sessionEntries);
   if (isSideChat && !readSideRelation(sessionEntries)) throw new Error("Invalid side chat metadata");
   const sideChatTools = isSideChat && !chatOnly;
-  const sideSystemMessages = sideChatTools
+  // SSH needs an explicit SDK allow-list, which disables pi's automatic restore.
+  // Replay the active branch, including pre-compaction deltas. Only a missing
+  // loadout permits defaults; an empty or entirely unsupported one grants nothing.
+  const restoreRemoteTools = remote && !sideChatTools && pinnedToolNames === undefined;
+  const systemMessages = sideChatTools || restoreRemoteTools
     ? sessionManager.getBranch().flatMap((entry) => (
         entry.type === "message" && entry.message.role === "system" ? [entry.message] : []
       ))
     : [];
   const selectedToolNames = sideChatTools
-    ? sideRequestToolNames(pinnedToolNames, sideSystemMessages)
-    : pinnedToolNames;
+    ? sideRequestToolNames(pinnedToolNames, systemMessages)
+    : restoreRemoteTools && systemMessages.length > 0
+      ? getCurrentTools(systemMessages).map((tool) => tool.name)
+      : pinnedToolNames;
   const finishStartingSession = trackStartingSession(sessionCwd);
   const starting = (async () => {
     // Some extensions access the SDK's global theme even outside the terminal UI.
@@ -972,7 +979,7 @@ export async function startRpcSession(
               createReadOnlyMcpPolicyExtension(),
               ...(sideChatTools
                 ? [createSideChatToolPolicyExtension(resolveShellTools(
-                    sideExecutableToolNames(pinnedToolNames, sideSystemMessages),
+                    sideExecutableToolNames(pinnedToolNames, systemMessages),
                     settingsManager.getDefaultTools(),
                   ))]
                 : []),
@@ -1085,8 +1092,8 @@ export async function startRpcSession(
     // the allow-list. Never put an unselected remote tool into that list.
     const remoteTools = remote && remoteToolOptions(
       remote, sessionManager, () => services.resourceLoader.getExtensions(),
-      sideChatTools ? sideExecutableToolNames(pinnedToolNames, sideSystemMessages)
-        : selectedToolNames ?? settingsManager.getDefaultTools() ?? SSH_TOOLS,
+      sideChatTools ? sideExecutableToolNames(pinnedToolNames, systemMessages)
+        : selectedToolNames ?? settingsManager.getDefaultTools(),
     );
     const { session: inner, modelFallbackMessage } = await createAgentSessionFromServices({
       services,
@@ -1104,7 +1111,7 @@ export async function startRpcSession(
     // `defaultTools` names (such as `+codemode`), so installed extensions stay usable in
     // Pi Web just like in the `pi` CLI.
     if (remoteTools && !isSideChat && !subagentResources) {
-      inner.setActiveToolsByName(remoteToolNames(selectedToolNames ?? settingsManager.getDefaultTools() ?? SSH_TOOLS));
+      inner.setActiveToolsByName(remoteTools.tools);
     } else if (!remoteTools && !subagentResources && !chatOnly) {
       const initialToolNames = inner.getActiveToolNames();
       inner.setActiveToolsByName(

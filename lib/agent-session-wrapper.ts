@@ -2,9 +2,9 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { PiWebAgentEvent, ServerAgentEvent } from "./agent-events";
 import { getAgentDir, SessionManager, type AgentSessionEvent, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "crypto";
-import { existsSync, statSync } from "fs";
-import { dirname } from "path";
+import { createHash, randomUUID } from "crypto";
+import { existsSync, lstatSync, statSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
 import { isDeepStrictEqual } from "util";
 import { validateAgentImages } from "./image-attachments";
 import { EXTENSION_REPORTED_CODE } from "./agent-client";
@@ -64,13 +64,41 @@ import { recordSessionClosed } from "./rpc-session-lifecycle";
 /** One event of a session, as its listeners receive it (`lib/agent-events.ts`). */
 export type AgentEvent = ServerAgentEvent;
 
+const SWITCH_STOP = "pi-web:switch-stop";
+// A failed SDK append rolls back the entry. Still refuse the snapshot on this live manager.
+const unpersistedStops = new WeakSet<SessionMessageEntry>();
+
+// The SDK file may be read-only, damaged, or ahead of this wrapper. Only on
+// that exceptional path store an empty veto outside it, keyed to this one turn.
+function stopVetoPath(sessionId: string, userEntryId: string): string {
+  const key = createHash("sha256").update(JSON.stringify([sessionId, userEntryId])).digest("hex");
+  return join(getAgentDir(), `.pi-web-switch-stop-${key}`);
+}
+
+function hasStopVeto(sessionId: string, userEntryId: string): boolean {
+  try {
+    return !!lstatSync(stopVetoPath(sessionId, userEntryId), { throwIfNoEntry: false });
+  } catch {
+    return true; // Never infer permission to resume from an unreadable veto.
+  }
+}
+
 /** Match the interrupted user turn, not merely the session ID. */
 export function getInterruptedTurnUserEntryId(branch: readonly SessionEntry[]): string | null {
+  return interruptedTurnUser(branch)?.id ?? null;
+}
+
+function interruptedTurnUser(branch: readonly SessionEntry[]): SessionMessageEntry | null {
+  const stopped = new Set<string>();
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
+    if (entry.type === "custom" && entry.customType === SWITCH_STOP) {
+      const data = entry.data as { version?: unknown; userEntryId?: unknown } | undefined;
+      if (data?.version === 1 && typeof data.userEntryId === "string") stopped.add(data.userEntryId);
+    }
     if (entry.type !== "message") continue;
     const message = entry.message;
-    if (message.role === "user") return entry.id;
+    if (message.role === "user") return stopped.has(entry.id) || unpersistedStops.has(entry) ? null : entry;
     // An aborted or failed turn may be an operator Stop after our snapshot.
     // Without positive evidence of a switch interruption, do not restart it.
     if (message.role === "assistant" && message.stopReason !== "toolUse") return null;
@@ -376,6 +404,10 @@ export class AgentSessionWrapper {
   /** Extension dialogs, custom UIs, widgets, statuses and web cards (`lib/extension-ui-host.ts`). */
   readonly ui: ExtensionUiHost;
   private pendingPromptCount = 0;
+  // Each SDK backoff has a new identity. Neither an older watchdog nor a
+  // prompt held up in admission may interrupt a subsequent model call.
+  private retryWait: { attempt: number; maxAttempts: number; started: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  private stopGeneration = 0;
   /** Prompts that reached send() and wait on the extensions or their admission, not counted yet. */
   private arrivingPromptCount = 0;
   // Prompts waiting for the running compaction to finish (ParkedPrompt above).
@@ -409,7 +441,7 @@ export class AgentSessionWrapper {
   private readonly builtOnThinkingLevel: string | undefined;
   private mcpHostDisposed = false;
   // The MCP wait of the prompt being admitted; Stop ends it.
-  private mcpPromptWait: { controller: AbortController; done: Promise<void> } | null = null;
+  private mcpPromptWait: { controller: AbortController; done: Promise<void>; requestId?: string } | null = null;
   private unsubscribe: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private onDestroyCallback: (() => void) | null = null;
@@ -635,11 +667,45 @@ export class AgentSessionWrapper {
       || !this.sessionFile || !existsSync(this.sessionFile);
   }
 
+  private switchRunUser: SdkEvent<"message_end">["message"] | null = null;
+  private switchStopTarget: SessionMessageEntry | null = null;
+
   switchResumeCandidate(): { id: string; userEntryId: string } | null {
     if (!this.inner.isStreaming || this.pendingPromptCount !== 1 || this.arrivingPromptCount !== 0
       || this.activeMutatingCommands !== 0 || this.switchBlocked()) return null;
-    const userEntryId = getInterruptedTurnUserEntryId(this.inner.sessionManager.getBranch());
-    return userEntryId ? { id: this.sessionId, userEntryId } : null;
+    const user = interruptedTurnUser(this.inner.sessionManager.getBranch());
+    // Pi streams before the new prompt lands and appends *after* message_end.
+    // As in announceUserMessageEntry, match the actual object, not text or time.
+    if (!user?.id || (this.unsubscribe && user.message !== this.switchRunUser)) return null;
+    if (hasStopVeto(this.sessionId, user.id)) return null;
+    this.switchStopTarget = user;
+    return { id: this.sessionId, userEntryId: user.id };
+  }
+
+  private recordSwitchStop(target: SessionMessageEntry): void {
+    try {
+      const manager = this.inner.sessionManager;
+      // A queue or dialog may have arrived since capture. Only the turn must still match.
+      if (getInterruptedTurnUserEntryId(manager.getBranch()) !== target.id) return;
+      const file = manager.getSessionFile();
+      const latest = readLatestSessionEntryId(file);
+      if (!file || !existsSync(file) || (latest && !manager.getEntry(latest))) {
+        throw new Error("Cannot append to an unavailable or externally changed session");
+      }
+      // A tool may never unwind, or only append a result, not an aborted assistant.
+      // Advance pi's own leaf now; later real messages stay on the same branch.
+      manager.appendCustomEntry(SWITCH_STOP, { version: 1, userEntryId: target.id });
+    } catch {
+      unpersistedStops.add(target);
+      try {
+        writeFileSync(stopVetoPath(this.sessionId, target.id), "", { flag: "wx", mode: 0o600 });
+        console.warn("[pi-web] persisted switch Stop separately from session history");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          console.error("[pi-web] could not persist Stop for switch resume; disable resume before switching");
+        }
+      }
+    }
   }
 
   private hasBlockingUiRequest(): boolean {
@@ -745,9 +811,47 @@ export class AgentSessionWrapper {
     return this.mcpHost?.debugSnapshot?.() ?? null;
   }
 
+  private clearRetryWait(): void {
+    if (this.retryWait) clearTimeout(this.retryWait.timer);
+    this.retryWait = null;
+  }
+
+  private beginRetryWait({ attempt, maxAttempts, delayMs }: SdkEvent<"auto_retry_start">): void {
+    this.clearRetryWait();
+    // Respect longer configured backoffs. Only a stalled SDK sleep, never
+    // streaming a long reply or running a tool, is subject to this deadline.
+    const deadline = Math.max(8 * 60_000, delayMs + 30_000);
+    if (!Number.isFinite(deadline) || deadline > 2_147_483_647) return;
+    const expire = () => {
+      if (this.retryWait?.timer !== timer) return;
+      if (!this.isAlive() || !this.inner.isRetrying) return this.clearRetryWait();
+      // Unlike a user Stop, a timer has no caller to receive recalled drafts.
+      // Leave accepted work attached to its original run until Stop/Recall.
+      if (this.inner.pendingMessageCount || this.parkedDuringCompaction.length || this.activeMutatingCommands) {
+        timer = setTimeout(expire, 30_000);
+        timer.unref?.();
+        this.retryWait.timer = timer;
+        return;
+      }
+      this.clearRetryWait();
+      console.warn(`[pi-web] cancelling stalled retry wait (${attempt}/${maxAttempts})`);
+      // Do not take or dispatch any queued messages on the user's behalf.
+      void this.withFinalIdleReset(() => this.inner.abort()).catch(() => {
+        console.warn("[pi-web] stalled retry cancellation failed");
+      });
+    };
+    let timer = setTimeout(expire, deadline);
+    timer.unref?.();
+    this.retryWait = { attempt, maxAttempts, started: Date.now(), timer };
+  }
+
   start(): void {
     this.startedAt = Date.now();
     this.unsubscribe = this.inner.subscribe((event) => {
+      if (event.type === "auto_retry_start") this.beginRetryWait(event);
+      if (event.type === "agent_start" || event.type === "auto_retry_end" || event.type === "agent_settled") this.clearRetryWait();
+      if ((event.type === "message_start" || event.type === "message_end") && event.message?.role === "user") this.switchRunUser = event.message;
+      if (event.type === "agent_settled") this.switchRunUser = null;
       this.lastEventType = typeof event.type === "string" ? event.type : null;
       this.lastEventAt = Date.now();
       this.ui.scheduleExtensionFrameRender();
@@ -1492,6 +1596,8 @@ export class AgentSessionWrapper {
 
   async send(command: Record<string, unknown>): Promise<unknown> {
     const type = command.type as string;
+    const retryAtArrival = type === "prompt" && this.inner.isRetrying ? this.retryWait : null;
+    const stopAtArrival = this.stopGeneration;
     // A status read (the chat's reconciliation, every few seconds while it runs) would hide the
     // last command that did something; it never resets the idle timer either.
     if (type !== "get_state") {
@@ -1507,6 +1613,7 @@ export class AgentSessionWrapper {
       throw refusal(`Cannot ${type} while another session command is running`, 409);
     }
 
+    if (type === "abort") this.stopGeneration++;
     const tracksMutation = !allowedDuringReplacement;
     if (tracksMutation) this.activeMutatingCommands += 1;
     // A prompt counts from its arrival: a `!` sent right after it must not start
@@ -1547,9 +1654,27 @@ export class AgentSessionWrapper {
       // and a returned promise would run it before the command ends.
       switch (type) {
       case "prompt":
-        return await this.runPrompt(command, promptCounted);
+        return await this.runPrompt(command, promptCounted, retryAtArrival, stopAtArrival);
+
+      case "abort_mcp_wait": {
+        // A pre-ACK Stop has no authority over a run. If this exact wait
+        // has ended, never fall through to an unscoped abort or clearQueue.
+        const wait = this.mcpPromptWait;
+        if (!wait?.requestId || command.requestId !== wait.requestId || wait.controller.signal.aborted) {
+          throw refusal("MCP wait changed; check the current turn before stopping", 409);
+        }
+        wait.controller.abort();
+        await wait.done;
+        return null;
+      }
 
       case "abort": {
+        // Pin the captured turn before yielding. Signal Stop before doing disk work,
+        // but do not wait for abort() (or MCP) to settle to record it. Pi also gets
+        // to finish the synchronous append if Stop came from a message_end listener.
+        const target = this.switchStopTarget;
+        this.switchStopTarget = null;
+        if (target) queueMicrotask(() => this.recordSwitchStop(target));
         this.forceShutdownOnIdle = true;
         // Arm the forced cleanup now: the reset above ran before this flag,
         // and the final reset only runs once the SDK run has unwound.
@@ -1831,12 +1956,18 @@ export class AgentSessionWrapper {
   }
 
   /** `prompt`: admits the submission, expands its session references, parks it behind a manual compaction, and either starts a run or joins the one streaming. */
-  private async runPrompt(command: Record<string, unknown>, promptCounted: () => void): Promise<unknown> {
+  private async runPrompt(
+    command: Record<string, unknown>, promptCounted: () => void,
+    retryAtArrival: AgentSessionWrapper["retryWait"], stopAtArrival: number,
+  ): Promise<unknown> {
     // Serialize only admission. Once the preceding prompt has either
     // passed or failed preflight, the SDK can atomically decide whether
     // this submission starts a run or joins its streaming queue.
     const releaseAdmission = await this.acquirePromptAdmission();
     try {
+      // A Stop can overtake any admission, including a second submission
+      // waiting behind a preemption which has already cleared retryWait.
+      if (stopAtArrival !== this.stopGeneration) throw refusal("Session stopped before prompt admission", 409);
       // The composer's # session references (`[title](#session:uuid)`) expand
       // here, once: the model, a parked prompt and the transcript all see the
       // same expanded content (lib/session-reference.ts). Protected tokens
@@ -1865,10 +1996,12 @@ export class AgentSessionWrapper {
       // A resume is not a retry. Check under the same admission lock as a
       // manual send, after any asynchronous reference expansion. Refuse a
       // changed, completed or busy turn instead of appending another prompt.
+      if (stopAtArrival !== this.stopGeneration) throw refusal("Session stopped during prompt admission", 409);
       const resuming = command.resumeAfterSwitchFrom !== undefined;
       const changed = () => this.switchBlocked() || this.ui.pendingUiRequests.size > 0
         || this.activeMutatingCommands !== 1 || this.inner.isStreaming
-        || getInterruptedTurnUserEntryId(this.inner.sessionManager.getBranch()) !== command.resumeAfterSwitchFrom;
+        || getInterruptedTurnUserEntryId(this.inner.sessionManager.getBranch()) !== command.resumeAfterSwitchFrom
+        || hasStopVeto(this.sessionId, command.resumeAfterSwitchFrom as string);
       if (resuming && (
         typeof command.resumeAfterSwitchFrom !== "string" || command.message !== "继续"
         || command.streamingBehavior !== undefined || command.images !== undefined
@@ -1884,9 +2017,27 @@ export class AgentSessionWrapper {
       if (this.chatOnlyExtensionModel && !(model && this.inner.modelRuntime.getModel(model.provider, model.id))) {
         throw chatOnlyExtensionModelError(this.chatOnlyExtensionModel.provider, this.chatOnlyExtensionModel.id);
       }
-      this.ui.renewExtensionUiStop();
       const promptImages = command.images as Array<{ type: "image"; data: string; mimeType: string }> | undefined;
       const streamingBehavior = command.streamingBehavior as "steer" | "followUp" | undefined;
+      // A deliberate new plain prompt may replace a sleeping retry. A queued
+      // insert, slash command, or switch continuation never cancels the run.
+      // Do not strand previously accepted input or let a concurrent Stop race
+      // this cancellation into a brand-new prompt.
+      if (retryAtArrival && !resuming && streamingBehavior === undefined && promptMessage.trim()
+        && !promptMessage.trimStart().startsWith("/")) {
+        if (this.retryWait !== retryAtArrival || !this.inner.isRetrying || this.inner.pendingMessageCount
+          || this.parkedDuringCompaction.length || this.inner.isCompacting || this.forceShutdownOnIdle
+          || stopAtArrival !== this.stopGeneration || !this.isAlive()) {
+          throw refusal("Retry changed, stopped or has queued messages", 409);
+        }
+        this.clearRetryWait();
+        await this.withFinalIdleReset(() => this.inner.abort());
+        if (!this.isAlive() || stopAtArrival !== this.stopGeneration || this.inner.isStreaming
+          || this.inner.isCompacting || this.inner.pendingMessageCount) {
+          throw refusal("Session stopped or changed during retry cancellation", 409);
+        }
+      }
+      this.ui.renewExtensionUiStop();
       let preflightAccepted = false;
       let preflightSettled = false;
       let promptSettled = false;
@@ -1943,7 +2094,9 @@ export class AgentSessionWrapper {
             finishPrompt();
             throw refusal(MCP_WAIT_STOPPED_MESSAGE, 409);
           });
-        const wait = { controller, done: waited.then(() => undefined, () => undefined) };
+        const requestId = typeof command.requestId === "string" && /^[a-f0-9]{32}$/.test(command.requestId)
+          ? command.requestId : undefined;
+        const wait = { controller, requestId, done: waited.then(() => undefined, () => undefined) };
         this.mcpPromptWait = wait;
         try {
           await waited;
@@ -1956,6 +2109,10 @@ export class AgentSessionWrapper {
       if (resuming && (this.arrivingPromptCount !== 0 || this.pendingPromptCount !== 1 || changed())) {
         finishPrompt();
         return { resumed: false, reason: "session-changed-or-busy" };
+      }
+      if (stopAtArrival !== this.stopGeneration) {
+        finishPrompt();
+        throw refusal("Session stopped before prompt dispatch", 409);
       }
       // A new prompt, not one queued into a run: what an earlier run's Stop said is over.
       // Not at acceptance: pi accepts a command that awaits a run of its own after that
@@ -2064,6 +2221,11 @@ export class AgentSessionWrapper {
       isCompacting: this.inner.isCompacting,
       autoCompactionEnabled: this.inner.autoCompactionEnabled,
       autoRetryEnabled: this.inner.autoRetryEnabled,
+      autoRetry: this.retryWait && this.inner.isRetrying ? {
+        attempt: this.retryWait.attempt, maxAttempts: this.retryWait.maxAttempts,
+        elapsedMs: Math.max(0, Date.now() - this.retryWait.started),
+      } : null,
+      ...(this.mcpPromptWait?.requestId ? { mcpWaitId: this.mcpPromptWait.requestId } : {}),
       model: model ? { id: model.id, provider: model.provider } : undefined,
       messageCount: 0,
       pendingMessageCount: this.inner.pendingMessageCount,
@@ -2331,6 +2493,7 @@ export class AgentSessionWrapper {
   destroy(): void {
     if (!this._alive) return;
     this._alive = false;
+    this.clearRetryWait();
     this.closingAt ??= Date.now();
     this.disposeMcpHost();
     // Tell attached SSE listeners to drop this instance so the browser

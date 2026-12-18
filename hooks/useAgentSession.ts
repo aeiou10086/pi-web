@@ -94,6 +94,8 @@ interface LastAssistantTextResponse {
   text?: string;
 }
 
+type RetryInfo = { attempt: number; maxAttempts: number; errorMessage?: string };
+
 type AgentStateResponse = {
   model?: { provider: string; id: string };
   contextUsage?: { percent: number | null; contextWindow: number; tokens: number | null } | null;
@@ -103,6 +105,7 @@ type AgentStateResponse = {
   thinkingLevel?: string;
   isStreaming?: boolean;
   isPromptRunning?: boolean;
+  autoRetry?: { attempt: number; maxAttempts: number; elapsedMs: number } | null;
   isBashRunning?: boolean;
   isCompacting?: boolean;
   autoCompactionEnabled?: boolean;
@@ -362,7 +365,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [pendingBash, setPendingBash] = useState<PendingBash | null>(null);
   const [toolPreset, setToolPreset] = useState<ToolPreset>(CONFIGURED_TOOL_PRESET);
   const [promptMissingCwd, setPromptMissingCwd] = useState<string | null>(null);
-  const [retryInfo, setRetryInfo] = useState<{ attempt: number; maxAttempts: number; errorMessage?: string } | null>(null);
+  const [retryInfo, setRetryInfo] = useState<RetryInfo | null>(null);
+  // A snapshot knows about automatic retries only, not summarizer retries or
+  // the error shown by the live stream. Never let it replace a newer event.
+  const retrySourceRef = useRef<"auto" | "summary" | null>(null);
+  const runSnapshotVersionRef = useRef(0);
+  const showRetry = useCallback((info: RetryInfo | null, source: "auto" | "summary" = "auto") => {
+    runSnapshotVersionRef.current++;
+    retrySourceRef.current = info ? source : null;
+    setRetryInfo(info);
+  }, []);
   const [contextUsage, setContextUsage] = useState<{ percent: number | null; contextWindow: number; tokens: number | null } | null>(null);
   // Active time read from the live state, with the session it belongs to: the
   // panel's snapshot is older than the transcript on screen, and this is what
@@ -1204,12 +1216,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentRunningRef.current = false;
     setAgentRunning(false);
     setAgentPhase(null);
-    setRetryInfo(null);
+    showRetry(null);
     setActiveToolResults(new Map());
     setToolClocks(NO_TOOL_CLOCKS);
     dispatch({ type: "end" });
     return wasRunning;
-  }, [dispatch]);
+  }, [dispatch, showRetry]);
 
   const notifyPromptStage = useCallback((runId: number, aborted = false, subagentsActive = false) => {
     if (notifiedPromptRunIdRef.current === runId) return false;
@@ -1473,10 +1485,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         extensionUiConnected(Array.isArray(event.pendingExtensionUiIds) ? event.pendingExtensionUiIds : undefined);
         // The replay that follows brings each running call's start with its elapsed time.
         setToolClocks(endedToolClocks);
+        admissionRef.current?.reconnect(event.isStreaming);
         if (event.isStreaming === true) {
           if (admissionRef.current?.preparing || admissionRef.current?.ended) disposeControls();
           if (!sdkAgentActiveRef.current) agentStartVersionRef.current++;
-          admissionRef.current?.observeStart();
           cancelEventStreamGrace();
           sdkAgentActiveRef.current = true;
           agentRunningRef.current = true;
@@ -1492,9 +1504,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "agent_start":
-        // A second SDK run can start without a second browser prompt.
-        if (admissionRef.current?.preparing || admissionRef.current?.ended || sdkAgentActiveRef.current) disposeControls();
-        else admissionRef.current?.observeStart();
+        // A retry's agent_start belongs to the same FIFO, even if the original
+        // or an insert is still awaiting its HTTP ACK. An independent start
+        // cancels the old Stop (including its POST) before observing this one.
+        if (admissionRef.current?.supersededByStart) disposeControls();
+        (admissionRef.current ??= new PromptAdmission()).startAttempt("started");
         agentStartVersionRef.current++;
         markPromptLanded();
         cancelEventStreamGrace();
@@ -1505,18 +1519,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // A retry's wait is over once its run starts, as pi's TUI shows it: the
         // successful auto_retry_end comes only with the retry's first complete
         // reply, which can stream for minutes.
-        setRetryInfo(null);
+        showRetry(null);
         dispatch({ type: "start" });
         break;
       case "agent_end":
-        if (admissionRef.current?.preparing) break;
-        admissionRef.current?.close();
-        // One logical prompt can emit multiple agent_end events before retrying,
-        // compacting, or continuing messages queued by extension handlers.
-        // Keep the stream open until prompt_done/agent_settled and the idle grace.
-        if (!agentRunningRef.current) break;
+        if (admissionRef.current?.preparing || !agentRunningRef.current) break;
+        // The wire has no willRetry. Pause while the outcome is unknown; a
+        // retry resumes this gate, agent_settled retires it.
+        (admissionRef.current ??= new PromptAdmission()).endAttempt();
         setAgentPhase(null);
-        setRetryInfo(null);
+        showRetry(null);
         dispatch({ type: "end" });
         if (sessionIdRef.current) {
           const sid = sessionIdRef.current;
@@ -1542,6 +1554,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "agent_settled": {
         if (admissionRef.current?.preparing) break;
         admissionRef.current?.close();
+        showRetry(null);
         const agentWasActive = sdkAgentActiveRef.current;
         sdkAgentActiveRef.current = false;
         if (!agentWasActive || rpcPromptPendingRef.current) break;
@@ -1564,7 +1577,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "prompt_done":
         {
           if (admissionRef.current?.preparing) break;
-          admissionRef.current?.close();
+          if (!sdkAgentActiveRef.current) admissionRef.current?.close();
+          runSnapshotVersionRef.current++;
           markPromptLanded();
           const runId = promptRunIdRef.current;
           const promptWasPending = rpcPromptPendingRef.current;
@@ -1774,20 +1788,28 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         });
         break;
       case "auto_retry_start":
-        setRetryInfo({ attempt: event.attempt, maxAttempts: event.maxAttempts, errorMessage: event.errorMessage });
+        if (admissionRef.current?.preparing || admissionRef.current?.ended) disposeControls();
+        (admissionRef.current ??= new PromptAdmission()).startAttempt("retry");
+        agentStartVersionRef.current++;
+        cancelEventStreamGrace();
+        sdkAgentActiveRef.current = true;
+        agentRunningRef.current = true;
+        setAgentRunning(true);
+        showRetry({ attempt: event.attempt, maxAttempts: event.maxAttempts, errorMessage: event.errorMessage });
         break;
       case "auto_retry_end":
-        setRetryInfo(null);
+        admissionRef.current?.restoreRetry(false);
+        showRetry(null);
         break;
       // A compaction's or branch summary's summarizer call failed and waits to try
       // again, on the same retry budget as a turn: pi's TUI shows the error and the
       // countdown, here the retry banner does for the wait, as for a turn's retry.
       case "summarization_retry_scheduled":
-        setRetryInfo({ attempt: event.attempt, maxAttempts: event.maxAttempts, errorMessage: event.errorMessage });
+        showRetry({ attempt: event.attempt, maxAttempts: event.maxAttempts, errorMessage: event.errorMessage }, "summary");
         break;
       case "summarization_retry_attempt_start":
       case "summarization_retry_finished":
-        setRetryInfo(null);
+        showRetry(null);
         break;
       case "compaction_start":
         setIsCompacting(true);
@@ -1798,7 +1820,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setIsCompacting(false);
         // pi sends summarization_retry_finished first; a stream down for that
         // retry missed it, and its banner would stay above an idle composer.
-        setRetryInfo(null);
+        showRetry(null);
         if (event.errorMessage) {
           setCompactError(event.errorMessage);
           setCompactResult(null);
@@ -1833,7 +1855,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         removeExtensionDialog(event.id);
         break;
     }
-  }, [addNotice, applyExtensionDisplays, applyLiveUsage, cancelEventStreamGrace, closeEvents, dispatch, disposeControls, extensionUiConnected, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage, syncLiveModel]);
+  }, [addNotice, applyExtensionDisplays, applyLiveUsage, cancelEventStreamGrace, closeEvents, dispatch, disposeControls, extensionUiConnected, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage, showRetry, syncLiveModel]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
@@ -1877,6 +1899,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
 
     admissionRef.current?.dispose();
+    runSnapshotVersionRef.current++;
     const promptRunId = promptRunIdRef.current + 1;
     cancelEventStreamGrace();
     rpcPromptPendingRef.current = true;
@@ -1966,6 +1989,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       promptRequestStarted = true;
       const queuedAck = await sendAgentCommand<{ queued?: boolean }>(sentSessionId, {
         type: "prompt",
+        requestId: admission.requestId,
         message,
         ...(piImages?.length ? { images: piImages } : {}),
       }, { signal: AbortSignal.timeout(PROMPT_TIMEOUT_MS) });
@@ -2099,8 +2123,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const current = () => sessionHookMountedRef.current && sessionIdRef.current === sid
       && stopRequestRef.current === admission && (!sessionPropIdRef.current || sessionPropIdRef.current === sid);
     try {
-      const ack = await admission.stop(agentStatusUrl(sid), async (signal) => {
+      const ack = await admission.stop(agentStatusUrl(sid), async (signal, mcpWaitId) => {
         if (!current() || !(bash ? bashRunningRef.current : agentRunningRef.current)) return;
+        if (mcpWaitId) {
+          // The prompt's own definitive refusal restores its draft.
+          await sendAgentCommand(sid, { type: "abort_mcp_wait", requestId: mcpWaitId }, { signal });
+          return;
+        }
         const recalled = await sendAgentCommand<RecalledPrompts | null>(sid, { type: bash ? "abort_bash" : "abort" }, { signal });
         return { recalled };
       });
@@ -2550,10 +2579,25 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // What a session read with its state (`loadSession(…, includeState)`) says is
   // under way on the server: a run or command, a `!` command, a compaction. The
   // mount and a hidden page's return show it the same way.
-  const applyLoadedAgentState = useCallback((sid: string, agentState: LoadedAgentState | null) => {
+  const applyLoadedAgentState = useCallback((sid: string, agentState: LoadedAgentState | null, currentRun: boolean) => {
+    const retry = agentState?.state?.autoRetry;
+    if (currentRun && retrySourceRef.current !== "summary" && retry !== undefined) {
+      if (retry && agentState?.running && (agentState.state?.isStreaming || agentState.state?.isPromptRunning)) {
+        const { attempt, maxAttempts } = retry;
+        // Ignore idle polls still in flight from before the reconnect.
+        agentStartVersionRef.current++;
+        retrySourceRef.current = "auto";
+        setRetryInfo((prev) => prev?.attempt === attempt && prev.maxAttempts === maxAttempts ? prev : { attempt, maxAttempts });
+        (admissionRef.current ??= new PromptAdmission()).restoreRetry(true);
+      } else {
+        admissionRef.current?.restoreRetry(false);
+        retrySourceRef.current = null;
+        setRetryInfo(null);
+      }
+    }
     if (agentState?.running) {
       loadTools(sid);
-      if (agentState.state?.isStreaming || agentState.state?.isPromptRunning) {
+      if (currentRun && (agentState.state?.isStreaming || agentState.state?.isPromptRunning)) {
         sdkAgentActiveRef.current = Boolean(agentState.state.isStreaming);
         rpcPromptPendingRef.current = Boolean(agentState.state.isPromptRunning);
         agentRunningRef.current = true;
@@ -2578,19 +2622,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [applyExtensionDisplays, dispatch, loadTools, waitForBashSettlement, waitForPromptSettlement]);
 
-  // A released stream opened again, or a dropped one reconnected
-  // (useSessionEventStream): read what it missed, shown as the mount shows it.
-  readAfterReattachRef.current = (sid: string) => {
-    void loadSession(sid, false, true).then((load) => {
-      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
-      const agentState = load.status === "loaded" ? load.agentState : null;
-      applyLoadedAgentState(sid, agentState);
-      // A run that settled while the stream was down sent its end to nobody:
-      // confirm with a fresh status read, then settle it as a missed end would.
-      const live = agentState?.running && (agentState.state?.isStreaming || agentState.state?.isPromptRunning);
-      if (load.status === "loaded" && !live && agentRunningRef.current) void waitForPromptSettlement(sid, promptRunIdRef.current);
-    });
-  };
+  const restoredFromCacheRef = useRef(false);
+  // Capture before history, not just before /state: events can arrive during
+  // either request, and the mount's read can finish after a reconnect's.
+  const resumeSession = useCallback(async (sid: string, mount?: { initial?: SessionData }) => {
+    const version = ++runSnapshotVersionRef.current;
+    // A reconnect must not join a history-only flight (e.g. agent_end).
+    const force = !!mount || loadFlightsRef.current.has(sid);
+    const load = await loadSession(sid, !!mount && !restoredFromCacheRef.current, true, { force, initial: mount?.initial });
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || endedSessionRef.current || load.status !== "loaded") return;
+    const { agentState } = load;
+    const currentRun = version === runSnapshotVersionRef.current;
+    applyLoadedAgentState(sid, agentState, currentRun);
+    // A run that settled while the stream was down sent its end to nobody.
+    const live = agentState?.running && (agentState.state?.isStreaming || agentState.state?.isPromptRunning);
+    if (!mount && currentRun && !live && agentRunningRef.current) void waitForPromptSettlement(sid, promptRunIdRef.current);
+  }, [applyLoadedAgentState, loadSession, waitForPromptSettlement]);
+  readAfterReattachRef.current = resumeSession;
 
   // A cached view is restored before the first paint. In a layout effect: a
   // passive one runs after the browser painted the "Loading session..." frame
@@ -2598,7 +2646,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // waited for its read, lib/session-view-prefetch.ts; a restore). Only the
   // settled history fields are restored — no streaming, queue, or run state —
   // and the background read below remains authoritative.
-  const restoredFromCacheRef = useRef(false);
   useLayoutEffect(() => {
     if (!session) return;
     sessionIdRef.current = session.id;
@@ -2649,11 +2696,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Other forced reads (including a real visit back) still revalidate.
     if (session && !loadFlightsRef.current.has(`force:${session.id}`)) {
       sessionIdRef.current = session.id;
-      loadSession(session.id, !restoredFromCacheRef.current, true, {
-        force: true, initial: takeInitialSession(session),
-      }).then((load) => {
-        applyLoadedAgentState(session.id, load.status === "loaded" ? load.agentState : null);
-      });
+      void resumeSession(session.id, { initial: takeInitialSession(session) });
     }
     return () => {
       sessionHookMountedRef.current = false;

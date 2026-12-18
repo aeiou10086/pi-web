@@ -1,6 +1,106 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderSession } from "./__fixtures__/agent-session-harness.mjs";
+import { deferred, renderSession } from "./__fixtures__/agent-session-harness.mjs";
+
+const connected = { type: "connected", sessionId: "s1", isStreaming: true };
+const waiting = { attempt: 1, maxAttempts: 3, elapsedMs: 1500 };
+const snapshot = (autoRetry) => ({ running: true, state: { isStreaming: true, isPromptRunning: true, autoRetry } });
+const liveRetry = { type: "auto_retry_start", attempt: 2, maxAttempts: 3, delayMs: 2000, errorMessage: "busy" };
+
+async function reconnect(env) {
+  env.open().at(-1).onerror(new Event("error"));
+  await env.tick(1100);
+  await env.emit(connected);
+}
+
+test("a refresh and reconnect restore only the waiting attempt; null clears a missed end", async (t) => {
+  const env = await renderSession(t, { server: { state: () => snapshot(waiting) } });
+  const banner = () => env.hook.result.retryInfo;
+  assert.deepEqual(banner(), { attempt: 1, maxAttempts: 3 });
+  await env.emit({ type: "agent_start" });
+  assert.equal(banner(), null);
+  await reconnect(env);
+  assert.deepEqual(banner(), { attempt: 1, maxAttempts: 3 });
+  env.server.state = () => snapshot(null);
+  await reconnect(env);
+  assert.equal(banner(), null);
+  assert.equal(env.hook.result.agentRunning, true);
+});
+
+test("a late mount snapshot cannot overwrite live retry details or restore a finished wait", async (t) => {
+  for (const event of [liveRetry, { type: "agent_start" }, { type: "auto_retry_end" }]) {
+    const state = deferred();
+    const env = await renderSession(t, { server: { state: () => state.promise } });
+    await env.emit({ type: "agent_start" }, event);
+    state.resolve(snapshot(waiting));
+    await env.step();
+    assert.deepEqual(env.hook.result.retryInfo, event === liveRetry
+      ? { attempt: 2, maxAttempts: 3, errorMessage: "busy" } : null);
+    await env.teardown();
+  }
+});
+
+test("a pre-disconnect idle poll cannot finish a restored retry", async (t) => {
+  const env = await renderSession(t);
+  await env.emit({ type: "agent_start" });
+  const old = deferred();
+  env.server.status = () => old.promise;
+  window.dispatchEvent(new Event("online"));
+  await env.step();
+  env.server.status = env.server.state = () => snapshot(waiting);
+  await reconnect(env);
+  old.resolve({ running: false });
+  await env.step();
+  assert.equal(env.hook.result.agentRunning, true);
+  assert.equal(env.hook.result.retryInfo.attempt, 1);
+});
+
+test("a delayed mount cannot restore an older attempt over a newer reconnect snapshot", async (t) => {
+  const first = deferred();
+  const env = await renderSession(t, { server: { state: () => first.promise } });
+  env.server.state = () => snapshot({ ...waiting, attempt: 2 });
+  await reconnect(env);
+  assert.equal(env.hook.result.retryInfo.attempt, 2);
+  first.resolve(snapshot(waiting));
+  await env.step();
+  assert.equal(env.hook.result.retryInfo.attempt, 2);
+});
+
+test("an old snapshot cannot bring a retry into a new prompt", async (t) => {
+  const first = deferred();
+  const env = await renderSession(t, { server: { state: () => first.promise } });
+  await env.hook.result.handleSend("new");
+  first.resolve(snapshot(waiting));
+  await env.step();
+  assert.equal(env.hook.result.retryInfo, null);
+  await env.emit({ type: "prompt_done" });
+  assert.equal(env.hook.result.agentRunning, false);
+});
+
+test("a reconnect snapshot cannot erase a retry arriving while history loads", async (t) => {
+  const env = await renderSession(t);
+  const history = deferred();
+  const original = env.server.read;
+  env.server.read = () => history.promise;
+  env.server.state = () => snapshot(null);
+  await reconnect(env);
+  await env.emit(liveRetry);
+  history.resolve(original("s1"));
+  await env.step();
+  assert.deepEqual(env.hook.result.retryInfo, { attempt: 2, maxAttempts: 3, errorMessage: "busy" });
+});
+
+test("a snapshot for the same attempt keeps live errors, and autoRetry null leaves summarizer retries alone", async (t) => {
+  const env = await renderSession(t);
+  await env.emit({ type: "agent_start" }, liveRetry);
+  env.server.state = () => snapshot({ ...waiting, attempt: 2 });
+  await reconnect(env);
+  assert.equal(env.hook.result.retryInfo.errorMessage, "busy");
+  await env.emit({ ...liveRetry, type: "summarization_retry_scheduled" });
+  env.server.state = () => snapshot(null);
+  await reconnect(env);
+  assert.equal(env.hook.result.retryInfo.errorMessage, "busy");
+});
 
 // The retry banner (the hook's retryInfo) through one run that fails, waits and
 // retries, and through a compaction whose summarizer call does: the events come

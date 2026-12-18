@@ -81,10 +81,13 @@ export function createWebNotifier(pi, options = {}) {
     if (task) dispose(task);
     task = undefined;
   }
-  function captureSignal(t, ctx) {
+  function captureSignal(t, ctx, required = false) {
     try {
       const signal = ctx.signal;
-      if (signal === undefined) return;
+      if (signal === undefined) {
+        if (required) t.unsafe = true;
+        return;
+      }
       if (typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function') {
         t.unsafe = true;
         return;
@@ -103,8 +106,8 @@ export function createWebNotifier(pi, options = {}) {
     try { return ctx.mode === 'rpc' || (managed && ctx.mode === 'tui'); } catch { return false; }
   }
 
-  // Retain only sticky failure/eligibility flags and bounded tool IDs, never
-  // input, reply, tool arguments/results, or session history. IDs are needed
+  // Retain only eligibility flags and bounded IDs, never input, replies,
+  // tool arguments/results or session history. Tool IDs are needed
   // to distinguish parallel tools and detect a missing completion.
   function toolId(t, value) {
     if (typeof value !== 'string' || !value || value.length > 256) {
@@ -124,9 +127,32 @@ export function createWebNotifier(pi, options = {}) {
     if (typeof id !== 'string' || !t.tools.has(id)) { t.unsafe = true; return; }
     t.tools.set(id, true);
   }
+  function emptyError(message) {
+    return message?.role === 'assistant' && message.stopReason === 'error' &&
+      Array.isArray(message.content) && message.content.length === 0 &&
+      (message.usage?.output === undefined || message.usage.output === 0);
+  }
+  function finalReply(message) {
+    return message?.role === 'assistant' && message.stopReason === 'stop' &&
+      Array.isArray(message.content) &&
+      message.content.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) &&
+      !message.content.some(block => block?.type === 'toolCall');
+  }
+  function validEntryId(id) {
+    return typeof id === 'string' && id.length > 0 && id.length <= 256;
+  }
+  // SDK 1.10 exposes auto_retry_* and agent_end.willRetry to session listeners,
+  // not extensions. Recovery keeps the failed message entry but projects it to
+  // zero messages before continuing. A missing entry or a new loop isn't proof.
+  function wasOmitted(context, id) {
+    if (!Array.isArray(context?.contextEntries)) return false;
+    const prior = context.contextEntries.findLast(entry => entry.sourceEntry.id === id);
+    return prior?.sourceEntry.type === 'message' && Array.isArray(prior.messages) && prior.messages.length === 0;
+  }
   function observeMessage(t, message) {
     if (message?.role === 'assistant') {
-      if (message.stopReason === 'aborted' || message.stopReason === 'error') t.failed = true;
+      // An empty error is provisional only until its turn and loop are checked.
+      if (message.stopReason !== 'stop' && message.stopReason !== 'toolUse' && !emptyError(message)) t.failed = true;
       if (Array.isArray(message.content)) {
         const seen = new Set();
         for (const block of message.content) {
@@ -140,13 +166,30 @@ export function createWebNotifier(pi, options = {}) {
       finishTool(t, message.toolCallId, message.isError);
     }
   }
-  function observeOutcome(t, outcome) {
-    if (outcome === 'aborted' || outcome === 'error') t.failed = true;
-  }
+  // A provider can drop partial content from its final error message.
+  pi.on('message_update', () => {
+    if (task?.attempt) task.attempt.streamed = true;
+  });
   pi.on('message_end', (event, ctx) => {
     if (!task) return;
     captureSignal(task, ctx);
-    try { observeMessage(task, event.message); } catch { task.unsafe = true; }
+    try {
+      const attempt = task.attempt;
+      if (!attempt || attempt.closed || attempt.errorId) { task.unsafe = true; return; }
+      if (event.message?.role === 'assistant') {
+        if (attempt.messageReason !== undefined) task.unsafe = true;
+        attempt.messageReason = event.message.stopReason;
+        attempt.initialInput = false;
+      } else if (event.message?.role === 'user' && task.mode === 'tui') {
+        // Only the first loop has an original prompt. A continuation can
+        // receive user messages only against previously observed RPC steers.
+        if (attempt.initialInput) attempt.initialInput = false;
+        else if (task.pendingSteers > 0) task.pendingSteers--;
+        else task.unsafe = true;
+        attempt.users++;
+      }
+      observeMessage(task, event.message);
+    } catch { task.unsafe = true; }
   });
   pi.on('tool_execution_start', (event, ctx) => {
     if (!task) return;
@@ -163,54 +206,91 @@ export function createWebNotifier(pi, options = {}) {
     if (!task) return;
     captureSignal(task, ctx);
     try {
-      observeOutcome(task, event.outcome);
-      observeMessage(task, event.message);
-      if (Array.isArray(event.toolResults)) {
-        for (const result of event.toolResults) observeMessage(task, result);
+      const attempt = task.attempt;
+      const { message, outcome, messageEntryId, toolResults } = event;
+      if (!attempt || attempt.closed || attempt.errorId || message?.role !== 'assistant' || !Array.isArray(toolResults)) {
+        task.unsafe = true;
+        return;
       }
+      const { previousErrorId, messageReason } = attempt;
+      if (previousErrorId) {
+        if (messageReason === undefined || !validEntryId(messageEntryId) || messageEntryId === previousErrorId ||
+            !wasOmitted(event.context, previousErrorId)) task.unsafe = true;
+        attempt.previousErrorId = undefined;
+      }
+      if (messageReason !== undefined && messageReason !== message.stopReason) task.unsafe = true;
+      observeMessage(task, message);
+      for (const result of toolResults) {
+        if (result?.role !== 'toolResult') task.unsafe = true;
+        else observeMessage(task, result);
+      }
+      if (outcome === 'error' && task.mode === 'tui' && messageReason === 'error' &&
+          emptyError(message) && !attempt.streamed && toolResults.length === 0 && validEntryId(messageEntryId)) {
+        attempt.errorId = messageEntryId;
+      } else if (outcome !== 'completed' || message.stopReason === 'error') task.failed = true;
+      attempt.turnReason = message.stopReason;
+      attempt.messageReason = undefined;
+      attempt.streamed = false;
     } catch { task.unsafe = true; }
   });
 
   pi.on('input', (event, ctx) => {
-    if (!enabled || !isWeb(ctx) || event.source !== 'rpc') return;
+    if (!enabled || !isWeb(ctx)) return;
+    if (task && (event.source !== 'rpc' || event.streamingBehavior !== 'steer')) {
+      task.unsafe = true;
+      return;
+    }
+    if (event.source !== 'rpc') return;
+    if (task) {
+      // input precedes queue acceptance. Count deliveries, never prompt text.
+      if (task.mode === 'tui') task.pendingSteers++;
+      captureSignal(task, ctx);
+      return;
+    }
     // Do not retain input, images, history, tool data or any credential.
     if (typeof event.text !== 'string') return;
     const text = event.text.trim();
     if (!text || text.startsWith('/') || text.startsWith('!')) return;
-    if (task) {
-      // Steering is an update, not a second completed user task.
-      // Queued/overlapping distinct tasks lack a reliable task correlation ID
-      // in this contract: suppress rather than merge them into one success.
-      if (event.streamingBehavior !== 'steer') task.unsafe = true;
-      captureSignal(task, ctx);
-      return;
-    }
     if (event.streamingBehavior !== undefined) return;
     // First input may occur during prompt preflight. Do not assume isIdle=true.
-    task = { started: false, ended: false, boundaryOK: false, cancelled: false, failed: false, unsafe: false, signals: new Map(), tools: new Map() };
+    task = {
+      mode: ctx.mode, attempt: undefined, pendingSteers: 0, boundaryOK: false,
+      cancelled: false, failed: false, unsafe: false, signals: new Map(), tools: new Map(),
+    };
     captureSignal(task, ctx);
   });
 
   pi.on('agent_start', (_event, ctx) => {
     if (!task) return;
-    if (!isWeb(ctx)) { invalidate(); return; }
-    task.started = true;
-    task.ended = false;
+    if (!isWeb(ctx) || task.mode !== ctx.mode) { invalidate(); return; }
+    if (task.attempt && !task.attempt.closed) task.unsafe = true;
+    task.attempt = {
+      previousErrorId: task.attempt?.errorId, initialInput: !task.attempt, users: 0,
+      closed: false, streamed: false,
+    };
     task.boundaryOK = false;
-    captureSignal(task, ctx);
+    captureSignal(task, ctx, task.mode === 'tui');
   });
   pi.on('agent_end', (event, ctx) => {
     if (!task) return;
     captureSignal(task, ctx);
-    task.ended = false;
-    if (!Array.isArray(event.messages)) return;
+    const attempt = task.attempt;
+    if (!attempt || attempt.closed || attempt.previousErrorId || attempt.messageReason !== undefined || !Array.isArray(event.messages)) {
+      task.unsafe = true;
+      return;
+    }
     try {
-      for (const message of event.messages) observeMessage(task, message);
       const last = event.messages.at(-1);
-      task.ended = last?.role === 'assistant' && last.stopReason === 'stop' &&
-        Array.isArray(last.content) &&
-        last.content.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) &&
-        !last.content.some(block => block?.type === 'toolCall');
+      let users = 0;
+      for (const [index, message] of event.messages.entries()) {
+        if (message?.role === 'user') users++;
+        observeMessage(task, message);
+        if (emptyError(message) && (index !== event.messages.length - 1 || !attempt.errorId)) task.failed = true;
+      }
+      if (task.mode === 'tui' && users !== attempt.users) task.unsafe = true;
+      if (last?.role !== 'assistant' || last.stopReason !== attempt.turnReason) task.unsafe = true;
+      attempt.closed = attempt.errorId ? emptyError(last) : finalReply(last);
+      if (!attempt.closed) task.unsafe = true;
     } catch { task.unsafe = true; }
   });
   pi.on('agent_before_settle', (event, ctx) => {
@@ -218,7 +298,7 @@ export function createWebNotifier(pi, options = {}) {
     captureSignal(task, ctx);
     // 0.87.1 settled has no outcome/aborted field. Combine final boundary
     // metadata with captured signals and the latest low-level final message.
-    observeOutcome(task, event.outcome);
+    if (event.outcome !== 'completed' || !task.attempt?.closed || task.attempt.errorId) task.failed = true;
     task.boundaryOK = event.outcome === 'completed' && event.continue === false &&
       Array.isArray(event.context?.pendingMessages) && event.context.pendingMessages.length === 0;
   });
@@ -229,9 +309,9 @@ export function createWebNotifier(pi, options = {}) {
     let eligible = false;
     try {
       captureSignal(t, ctx);
-      eligible = enabled && isWeb(ctx) && (event.aborted === false ||
-        (ctx.mode === 'rpc' && event.aborted === undefined)) && t.started && t.ended && t.boundaryOK &&
-        !t.cancelled && !t.failed && !t.unsafe && t.signals.size > 0 &&
+      eligible = enabled && isWeb(ctx) && t.mode === ctx.mode && (event.aborted === false ||
+        (ctx.mode === 'rpc' && event.aborted === undefined)) && t.attempt?.closed && !t.attempt.errorId && t.boundaryOK &&
+        !t.cancelled && !t.failed && !t.unsafe && t.pendingSteers === 0 && t.signals.size > 0 &&
         [...t.tools.values()].every(completed => completed === true) &&
         [...t.signals.keys()].every(signal => signal.aborted === false) &&
         ctx.isIdle() === true && ctx.hasPendingMessages() === false;

@@ -4,7 +4,14 @@
 
 ## Web（Pi SDK 0.87.1 RPC / 1.10.0 蓝绿实例）
 
-新版 Web 以 TUI 模式运行扩展；只对 PIWEB_ROLE=prod 或 staging 且输入来源为 RPC 的任务生效。必须收到明确未取消的结束事件。
+SDK 1.10.0 的 Web 扩展运行在 TUI 模式，只接受 `PIWEB_ROLE=prod` 或 `staging` 且 `input.source=rpc` 的任务。旧版 0.87.1 RPC 保留原有结算兼容，不放宽错误判定。
+
+**重试与完成契约（1.10.0）**
+
+- `agent_end` 只结束一次底层循环。`auto_retry_*` 和 `agent_end.willRetry` 属于会话订阅事件，扩展收不到。扩展不解析错误文字，也不自行重试。
+- 例如 429 后，只有 `message_end`、`turn_end`、`agent_end` 一致指向无内容的 assistant 错误，且该轮没有流式更新、输出用量或工具结果，才暂不判死。下一次 `agent_start` 后，首个 `turn_end.context.contextEntries` 必须能按上次 `messageEntryId` 找到原消息条目，且其投影 `messages` 为空。缺条目不等于已省略。连续重试逐次核对；此前已成功的工具轮不算失败轮的局部输出。
+- 明确的 RPC `streamingBehavior=steer` 更新同一任务，包括退避期间。按输入和后续 `message_end` 的 `user` 消息逐条核销，并核对 `agent_end` 的用户消息数，不保存或比较正文。`followUp`、重叠普通输入、未投递或来源不明的追加消息均跳过通知。SDK 没有逐条关联 ID，计数不能证明消息内容相同。
+- 仅当最终 assistant 以 `stop` 结束且有非空文本、工具全部成功、`agent_before_settle` 为 `completed` 且不继续、无待处理消息、`agent_settled.aborted=false` 且会话空闲时，才提交一次。任何取消信号、最终失败、失败轮局部输出、工具失败或缺少恢复证据都不能被后续成功覆盖。
 
 在 Pi Web 的「插件管理」选择全局范围，输入本机 `integrations/pi-mac-notify/web/` 目录的实际绝对路径，安装并启用。保留 `package.json` 和 `notify.js`，不要再单独加载脚本。停用或移除也在该界面操作；变更后重新加载会话。全局包也会影响共享配置的其他 RPC 客户端，纯聊天模式不加载扩展。
 

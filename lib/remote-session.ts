@@ -1,4 +1,5 @@
-import { normalize, resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { dirname, join, normalize, resolve } from "node:path";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry } from "./types";
 import { refusal } from "./errors";
@@ -60,6 +61,39 @@ export function remoteFromEntries(entries: readonly SessionEntry[]) {
 export function remoteSessionState(entries: readonly SessionEntry[]) {
   const entry = latest(entries, REMOTE_SESSION_STATE_ENTRY_TYPE);
   return entry?.type === "custom" ? entry : undefined;
+}
+
+/** Explicit recovery only. A legacy remote connect could leave another host
+ * selected. Never let a normal start, a disconnect, or a changed key opt in.
+ * The caller only confirms the pinned target; no input is used as SSH state. */
+export function confirmedSshRestoreSeed(manager: SessionManager, expected: Record<string, unknown>) {
+  const entries = manager.getEntries();
+  const state = remoteSessionState(entries);
+  const stored = remoteFromEntries(entries);
+  if (!state || !stored || expected.leafId !== manager.getLeafId() || expected.stateId !== state.id
+    || expected.workspaceKey !== stored.workspaceKey || expected.workspaceCommand !== stored.command) return invalid();
+  const cwd = remoteAnchorDir(stored.workspaceKey);
+  if (normalize(manager.getCwd()) !== cwd || !lstatSync(dirname(cwd), { throwIfNoEntry: false })?.isDirectory()
+    || !lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()
+    || !lstatSync(join(cwd, "remote-workspace.json"), { throwIfNoEntry: false })?.isFile()) return invalid();
+  const anchor = remoteForAnchor(cwd);
+  if (!anchor || anchor.workspaceKey !== stored.workspaceKey || anchor.cwd !== stored.cwd
+    || !sameSshIdentity(anchor.command, stored.command)) return invalid();
+  const branch = manager.getBranch();
+  const descriptor = latest(entries, REMOTE_WORKSPACE_ENTRY_TYPE);
+  const initial = branch.find((e) => e.type === "custom" && e.customType === REMOTE_SESSION_STATE_ENTRY_TYPE);
+  const seed = initial?.type === "custom" ? initial.data as { command?: unknown; cwd?: unknown } : undefined;
+  if (!seed || seed.cwd !== stored.cwd || !sameSshIdentity(seed.command, stored.command)
+    || remoteSessionState(branch)?.id !== state.id || latest(branch, REMOTE_WORKSPACE_ENTRY_TYPE)?.id !== descriptor?.id) return invalid();
+  const data = state.data as Partial<{ version: number; connected: boolean; routeRemoteTools: boolean; command: string }> | null;
+  const from = typeof data?.command === "string" && parseSshCommand(data.command);
+  const to = parseSshCommand(stored.command);
+  if (data?.version !== 1 || data.connected !== true || data.routeRemoteTools !== true || !from || !to
+    || from.host.toLowerCase() === to.host.toLowerCase() || from.username !== to.username
+    || from.port !== to.port || from.identityFile !== to.identityFile) return invalid();
+  const restored = remoteWorkspaceSessionSeeds(stored).find(e => e.customType === REMOTE_SESSION_STATE_ENTRY_TYPE);
+  if (!restored) return invalid();
+  return restored;
 }
 
 /** Called before the resource loader or any session_start hook. Also covers a

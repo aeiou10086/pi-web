@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { resolveSessionPath } from "@/lib/session-reader";
-import { startRpcSession, getRpcSession, setRpcSessionTools } from "@/lib/rpc-manager";
+import { startRpcSession, getRpcSession, restoreRpcSshWorkspace, setRpcSessionTools } from "@/lib/rpc-manager";
 import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
 import { errorMessage, httpErrorStatus, refusal } from "@/lib/errors";
@@ -27,6 +27,15 @@ export async function POST(
       throw refusal("toolNames must be an array of strings", 400);
     }
     const toolNames = requestedToolNames as string[] | undefined;
+
+    if (body.type === "restore_ssh_workspace") {
+      if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+        throw refusal("Expected application/json", 400);
+      }
+      const file = await resolveSessionPath(id);
+      if (!file) throw refusal("Session not found", 404);
+      return NextResponse.json({ success: true, data: restoreRpcSshWorkspace(id, file, body) });
+    }
 
     // Fast path: already-running session
     const existing = getRpcSession(id);

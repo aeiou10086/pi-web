@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createAgentSessionFromServices, createAgentSessionServices, createEventBus, getAgentDir, initTheme, SessionManager, SettingsManager, type ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionFromServices, createAgentSessionServices, createEventBus, CURRENT_SESSION_VERSION, getAgentDir, initTheme, SessionManager, SettingsManager, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
-import { existsSync } from "fs";
+import { closeSync, existsSync, lstatSync, openSync, readSync } from "fs";
 import { llamaCppExtension } from "./pi-sdk-internals";
 import { resolveVisibleModels, selectInitialModelScope } from "./model-scope";
 import { findDeferredModel, findDeferredStartupModel, rememberProviderModels } from "./deferred-provider-models";
@@ -11,9 +11,9 @@ import {
   preferUserBashExtension,
   preferUserPowerShellExtension,
 } from "./project-command-env";
-import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionPathCache, resolveSessionPath } from "./session-reader";
+import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, readSessionHeader, resolveSessionPath } from "./session-reader";
 import { realPathOrResolved } from "./paths";
-import { remoteSessionState, seedRemoteSession } from "./remote-session";
+import { confirmedSshRestoreSeed, remoteSessionState, seedRemoteSession } from "./remote-session";
 import { remoteToolNames, remoteToolOptions, SSH_TOOLS } from "./remote-agent-tools";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { notifySessionComplete } from "./web-push";
@@ -304,6 +304,61 @@ export async function renameRpcSession(sessionId: string, name: string, writeToD
     if (!pending) return writeToDisk();
     await pending.catch(() => undefined);
   }
+}
+
+/** Synchronous from ownership check through append, like an offline rename.
+ * Do not start extensions or reconnect either endpoint as part of the write. */
+export function restoreRpcSshWorkspace(sessionId: string, file: string, expected: Record<string, unknown>) {
+  if (getRpcSession(sessionId) || getLocks().has(sessionId)) {
+    throw refusal("SSH recovery requires a closed session", 409);
+  }
+  const before = lstatSync(file, { throwIfNoEntry: false });
+  if (!before?.isFile() || before.nlink !== 1) throw refusal("Session not found", 404);
+  const header = readSessionHeader(file);
+  if (header?.id !== sessionId || header.version !== CURRENT_SESSION_VERSION) {
+    throw refusal("SSH recovery requires a matching current session", 409);
+  }
+  // SDK open repairs a missing final newline. Refuse an incomplete append
+  // before opening, even if the request would later fail its leaf check.
+  const fd = openSync(file, "r");
+  let lines = 0;
+  try {
+    const block = Buffer.allocUnsafe(64 * 1024);
+    let end = 0;
+    for (let offset = 0; offset < before.size;) {
+      const count = readSync(fd, block, 0, Math.min(before.size - offset, block.length), offset);
+      if (!count) throw refusal("Session changed during SSH recovery", 409);
+      const bytes = block.subarray(0, count);
+      for (let i = bytes.indexOf(10); i !== -1; i = bytes.indexOf(10, i + 1)) lines++;
+      end = bytes[count - 1];
+      offset += count;
+    }
+    if (end !== 10) throw refusal("SSH recovery requires a complete session file", 409);
+  } finally {
+    closeSync(fd);
+  }
+  const manager = SessionManager.open(file);
+  const entries = manager.getEntries();
+  // The SDK skips malformed lines and getBranch assumes acyclic parent links.
+  if (entries.length + 1 !== lines) throw refusal("Incomplete SSH session history", 409);
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry.id !== "string" || !entry.id || ids.has(entry.id)
+      || (entry.parentId !== null && !ids.has(entry.parentId))) throw refusal("Invalid SSH session history", 409);
+    ids.add(entry.id);
+  }
+  if (manager.getSessionId() !== sessionId || hasSubagentResourceSnapshot(entries) || hasSideMetadata(entries)) {
+    throw refusal("SSH recovery requires a matching main session", 409);
+  }
+  const seed = confirmedSshRestoreSeed(manager, expected);
+  const now = lstatSync(file);
+  if (now.nlink !== 1 || before.ino !== now.ino || before.dev !== now.dev || before.size !== now.size || before.mtimeMs !== now.mtimeMs) {
+    throw refusal("SSH recovery requires an unchanged main session", 409);
+  }
+  const entryId = manager.appendCustomEntry(seed.customType, seed.data);
+  invalidateSessionManagerCache(file);
+  invalidateSessionListCache();
+  return { sessionId, entryId };
 }
 
 export interface SetRpcSessionToolsResult {

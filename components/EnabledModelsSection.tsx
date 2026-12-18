@@ -3,7 +3,7 @@
 import type { MessageKey } from "@/lib/i18n/types";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import type { EnabledModelsView } from "@/lib/enabled-models";
+import { MODEL_SCOPE_CHANGED, type DeletedModel, type EnabledModelsView } from "@/lib/enabled-models";
 import {
   enabledModelsBulkActions,
   enabledModelsProviderToggle,
@@ -57,7 +57,8 @@ export interface EnabledModelsController {
   resync: (
     renames: { from: string; to: string }[],
     modelRenames: { from: string; to: string }[],
-  ) => void;
+    deletedModels: DeletedModel[],
+  ) => Promise<void>;
 }
 
 type MutationBody =
@@ -69,6 +70,7 @@ type MutationBody =
       op: "resync";
       renames: { from: string; to: string }[];
       modelRenames: { from: string; to: string }[];
+      deletedModels: DeletedModel[];
       fullyEnabled: string[];
     };
 
@@ -82,24 +84,24 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<string | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
-  const pendingRef = useRef<string | null>(null);
-  const queuedRef = useRef<{ key: string; body: MutationBody } | null>(null);
-  const mutateRef = useRef<((key: string, body: MutationBody) => void) | null>(null);
+  const queue = useRef(Promise.resolve());
 
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
+    const beforeWrite = queue.current;
     setLoading(true);
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
     fetch(`/api/models/enabled${query}`, { signal: controller.signal })
       .then(async (res) => {
         const data = await readJsonOrThrow<EnabledModelsView>(res);
+        if (controller.signal.aborted || beforeWrite !== queue.current) return;
         setView(data);
         setFailure(null);
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || beforeWrite !== queue.current) return;
         setFailure({ message: errorMessage(error) });
       })
       .finally(() => {
@@ -111,14 +113,10 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
   const mutate = useCallback((key: string, body: MutationBody) => {
     // A save can land while a switch is still in flight; queue it rather than
     // dropping it, or the panel keeps describing the previous models.json.
-    if (pendingRef.current) {
-      queuedRef.current = { key, body };
-      return;
-    }
-    pendingRef.current = key;
-    setPending(key);
-    setFailure(null);
-    void (async () => {
+    const request = queue.current.then(async () => {
+      setPending(key);
+      setFailure(null);
+      let messageKey: MessageKey | undefined;
       try {
         const res = await fetch("/api/models/enabled", {
           method: "PUT",
@@ -127,24 +125,23 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
         });
         const data = await readJsonBody<EnabledModelsView & { error?: string; reason?: string }>(res);
         if (!res.ok || data.error) {
-          const messageKey = data.reason ? FAILURE_KEYS[data.reason] : undefined;
-          setFailure(messageKey ? { messageKey } : { message: data.error ?? `HTTP ${res.status}` });
-          return;
+          messageKey = data.reason ? FAILURE_KEYS[data.reason] : undefined;
+          throw new Error(data.error ?? `HTTP ${res.status}`);
         }
         setView(data);
+        // Settings may have closed (and triggered a list read) before the
+        // write finished. Refresh open composers after the server commits.
+        window.dispatchEvent(new Event(MODEL_SCOPE_CHANGED));
       } catch (error) {
-        setFailure({ message: errorMessage(error) });
+        setFailure(messageKey ? { messageKey } : { message: errorMessage(error) });
+        if (body.op === "resync") throw error;
       } finally {
-        pendingRef.current = null;
         setPending(null);
-        const queued = queuedRef.current;
-        queuedRef.current = null;
-        if (queued) mutateRef.current?.(queued.key, queued.body);
       }
-    })();
+    });
+    queue.current = request.catch(() => {});
+    return request;
   }, [cwd]);
-
-  mutateRef.current = mutate;
 
   const setModels = useCallback((key: string, refs: string[], enabled: boolean) => {
     mutate(key, { op: "models", refs, enabled });
@@ -163,12 +160,19 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
   const resync = useCallback((
     renames: { from: string; to: string }[],
     modelRenames: { from: string; to: string }[],
+    deletedModels: DeletedModel[],
   ) => {
+    if (view?.scope === "project") {
+      // models.json was saved, but there is no writable scope to resync.
+      refresh();
+      window.dispatchEvent(new Event(MODEL_SCOPE_CHANGED));
+      return Promise.resolve();
+    }
     const fullyEnabled = (view?.providers ?? [])
       .filter((provider) => provider.models.length > 0 && provider.enabledCount === provider.models.length)
       .map((provider) => provider.id);
-    mutate("resync", { op: "resync", renames, modelRenames, fullyEnabled });
-  }, [mutate, view]);
+    return mutate("resync", { op: "resync", renames, modelRenames, deletedModels, fullyEnabled });
+  }, [mutate, refresh, view]);
 
   return {
     view,

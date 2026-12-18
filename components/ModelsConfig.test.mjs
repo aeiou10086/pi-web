@@ -5,6 +5,7 @@ import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
 const {
+  collectDeletedModels,
   collectModelRenames,
   deleteProviderEntry,
   duplicateModelDraft,
@@ -37,7 +38,7 @@ const {
 test("the models.json draft is measured against the file as loaded and as saved", async () => {
   const source = await readFile(new URL("./ModelsConfig.tsx", import.meta.url), "utf8");
   assert.match(source, /setConfig\(normalized\);\s*setSavedConfig\(normalized\);/);
-  assert.match(source, /setSavedOk\(true\);\s*setSavedConfig\(draft\);/);
+  assert.match(source, /await enabledModels\.resync\(renames, modelRenames, deletedModels\);\s*setSavedOk\(true\);\s*setSavedConfig\(draft\);/);
   assert.match(source, /return !sameModelsConfigDraft\(config, savedConfig\);/);
   assert.match(source, /onDirtyChange\?\.\(dirty\)/);
 });
@@ -148,7 +149,7 @@ test("model details offer a copy action that selects a new unsaved model", async
   assert.match(source, /setSelection\(\{ type: "model", providerName, index \}\)/);
   assert.match(source, /autoFocus=\{!model.id\}/);
   assert.match(source, /if \(loadError \|\| modelIdError\) return;/);
-  assert.match(source, /disabled=\{saving \|\| savedOk \|\| loadError !== null \|\| modelIdError !== null\}/);
+  assert.match(source, /disabled=\{saving \|\| savedOk \|\| enabledModels.pending !== null \|\| loadError !== null \|\| modelIdError !== null\}/);
 });
 
 test("copying a model preserves all settings without sharing nested objects", () => {
@@ -236,6 +237,21 @@ test("added and removed models never look like a rename", () => {
   const spliced = savedModelIds(draft(["aaa", "ddd"]));
   spliced.get("stepfun").splice(0, 1);
   assert.deepEqual(collectModelRenames(draft(["ddd"]), spliced, new Map()), []);
+});
+
+test("save reports only deleted saved identities across bulk removal, renames and re-additions", () => {
+  const saved = draft(["first", "second", "third", "fourth"]);
+  const tracking = { savedProviders: new Set(["stepfun"]), renames: new Map(), slots: savedModelIds(saved) };
+  const renamed = renameProviderEntry(saved, tracking, "stepfun", "relay");
+  const reduced = removeModelEntries(renamed, tracking.slots, "relay", [0, 2, 3]);
+  const edited = { providers: { relay: { models: [{ id: "second-renamed" }, { id: "third" }] } } };
+  trackAddedModels(tracking.slots, "relay", 1);
+  assert.deepEqual(collectDeletedModels(saved, edited, tracking.slots, tracking.renames), [
+    { provider: "stepfun", id: "first" }, { provider: "stepfun", id: "fourth" },
+  ]);
+  const deleted = deleteProviderEntry(reduced, tracking, "relay");
+  assert.deepEqual(collectDeletedModels(saved, deleted, tracking.slots, tracking.renames),
+    ["first", "second", "third", "fourth"].map((id) => ({ provider: "stepfun", id })));
 });
 
 test("a blank id in a half-typed row is not a rename yet", () => {

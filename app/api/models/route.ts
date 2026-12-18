@@ -18,17 +18,13 @@ import { cwdMissingBody } from "@/lib/missing-cwd";
 
 export const dynamic = "force-dynamic";
 
-async function loadModels(cwd: string, scopeAll = false): Promise<ModelsData> {
+async function loadModels(cwd: string, settings: SettingsManager, agentDir: string, scopeAll: boolean): Promise<ModelsData> {
   const nameMap = new Map<string, string>();
   let modelList: { id: string; name: string; provider: string; providerName: string }[] = [];
   let defaultModel: { provider: string; modelId: string } | null = null;
   const thinkingLevels: Record<string, string[]> = {};
   const thinkingLevelMaps: Record<string, Record<string, string | null>> = {};
 
-  const agentDir = getAgentDir();
-  // Gate untrusted project extensions and settings before picking or building
-  // a ModelRuntime (`createSettingsManagerForCwd`, `getModelRuntimeForCwd`).
-  const settings: SettingsManager = createSettingsManagerForCwd(cwd, agentDir);
   const modelRuntime = await getModelRuntimeForCwd(cwd, settings, agentDir);
   const modelError = modelRuntime.getError();
   const providerNames = providerDisplayNames(modelRuntime);
@@ -133,8 +129,13 @@ export async function GET(req: Request) {
   }
 
   try {
-    const cacheKey = scopeAll ? `${cwd}#all` : cwd;
-    const data = await loadModelsWithCache(cacheKey, () => loadModels(cwd, scopeAll));
+    // pi or another process can clear enabledModels without invalidating this
+    // process's cache. Key the list and its diagnostics by the same trusted
+    // settings snapshot the loader uses, including an explicit empty scope.
+    const agentDir = getAgentDir();
+    const settings = createSettingsManagerForCwd(cwd, agentDir);
+    const cacheKey = JSON.stringify([agentDir, cwd, settings.isProjectTrusted(), scopeAll, scopeAll ? null : settings.getEnabledModels()]);
+    const data = await loadModelsWithCache(cacheKey, () => loadModels(cwd, settings, agentDir, scopeAll));
     return Response.json(missingCwd ? { ...data, missingCwd } : data);
   } catch {
     const data = withSafeModelLoadFailure(EMPTY_MODELS);

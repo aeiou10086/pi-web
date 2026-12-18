@@ -12,7 +12,7 @@
  *
  * Every operation here is therefore a *minimal edit* of the existing pattern
  * list:
- * - a pattern that matches no available model is never touched: its provider
+ * - toggles never touch a pattern that matches no available model: its provider
  *   may just be missing a credential, the model may have been renamed, or the
  *   entry may have been written for another machine,
  * - only the pattern that actually covers a model being switched off is
@@ -28,6 +28,9 @@
  */
 
 import { isThinkingLevel } from "./thinking-levels";
+
+/** The Models panel finished writing; open selectors must read their own cwd again. */
+export const MODEL_SCOPE_CHANGED = "pi-web:model-scope-changed";
 
 /** How one configured pattern resolves against the available models. */
 export interface PatternResolution {
@@ -68,7 +71,7 @@ export interface EnabledModelsState {
   /**
    * Patterns that match no available model, so nothing here can tell what they
    * were for — a provider without a usable credential, a renamed or deleted
-   * model, a typo, another machine's config. Preserved by every edit but `prune`.
+   * model, a typo, another machine's config. Preserved by ordinary toggles.
    */
   stalePatterns: string[];
 }
@@ -104,7 +107,7 @@ export interface EnabledModelsView {
   /** True when nothing narrows the model list. */
   allEnabled: boolean;
   patterns: string[] | null;
-  /** Configured patterns that match no available model; every edit keeps them. */
+  /** Configured patterns that match no available model. */
   stalePatterns: string[];
   enabledTotal: number;
   availableTotal: number;
@@ -336,14 +339,11 @@ export function setModelsEnabled(
   return { ok: true, patterns, changed: !samePatterns(patterns, input.patterns) };
 }
 
-/**
- * Remove the scope entirely so every model is enabled again.
- *
- * This is the one operation that also drops stale patterns: keeping them would
- * re-narrow the selector the moment they match again (the provider gets a
- * credential back, say), which is the opposite of what "show every model" asks
- * for.
- */
+export interface DeletedModel {
+  provider: string;
+  id: string;
+}
+
 export interface ProviderRename {
   from: string;
   to: string;
@@ -443,7 +443,7 @@ export function constrainProviderEntries(input: EnabledModelsInput): EnabledMode
 /**
  * Drop the entries that match no available model.
  *
- * Every other operation preserves them, because an entry usually goes unmatched
+ * Ordinary toggles preserve them, because an entry usually goes unmatched
  * for a reason that can reverse itself (a provider signed out, a catalog not
  * refreshed yet). This one is the user saying they are gone for good, so it is
  * the only way to clean up after a provider renamed its models. A signed-out
@@ -461,6 +461,7 @@ export function pruneStaleEnabledModels(input: EnabledModelsInput): EnabledModel
   return { ok: true, patterns, changed: !samePatterns(patterns, input.patterns) };
 }
 
+/** Remove the scope entirely, including stale patterns that might match again. */
 export function clearEnabledModels(input: EnabledModelsInput): EnabledModelsEdit {
   return { ok: true, patterns: undefined, changed: input.patterns !== undefined };
 }

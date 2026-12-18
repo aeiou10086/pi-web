@@ -4,7 +4,7 @@ import type { SessionEntry } from "./types";
 import { refusal } from "./errors";
 import {
   buildRemoteWorkspaceKey, createRemoteBashOperations, isRemoteAnchorDir,
-  parseRemoteWorkspaceData, parseSshCommand, readRemoteWorkspaceSidecar,
+  parseRemoteWorkspaceData, parseSshCommand, readRemoteWorkspaceSidecar, sameSshIdentity,
   remoteAnchorDir, remoteWorkspaceSessionSeeds, REMOTE_SESSION_STATE_ENTRY_TYPE,
   REMOTE_WORKSPACE_ENTRY_TYPE, type RemoteWorkspace,
 } from "./remote-workspace";
@@ -44,7 +44,7 @@ export function newSessionWorkspace(requested: unknown, input?: unknown) {
   // /remote/validate writes the authoritative record. Never take an anchor path or
   // a replacement SSH command from a browser request.
   const remote = remoteForAnchor(cwd);
-  if (explicit && (!remote || remote.workspaceKey !== explicit.workspaceKey || remote.command !== explicit.command)) return invalid();
+  if (explicit && (!remote || remote.workspaceKey !== explicit.workspaceKey || !sameSshIdentity(remote.command, explicit.command))) return invalid();
   return { cwd: remote?.anchorDir ?? cwd, remote };
 }
 
@@ -77,11 +77,11 @@ export function seedRemoteSession(
     return undefined;
   }
   if (remoteAnchorDir(remote.workspaceKey) !== normalize(cwd)
-    || (requested && (requested.workspaceKey !== remote.workspaceKey || requested.command !== remote.command))) return invalid();
+    || (requested && (requested.workspaceKey !== remote.workspaceKey || !sameSshIdentity(requested.command, remote.command)))) return invalid();
   // session_start can reconnect before the first tool call. Check the saved
   // destination before letting the extension read it, not just at dispatch.
   const data = (state ?? carriedState)?.data as { command?: unknown } | null;
-  if (data?.command !== undefined && data.command !== remote.command) return invalid();
+  if (data?.command !== undefined && !sameSshIdentity(data.command, remote.command)) return invalid();
   for (const seed of remoteWorkspaceSessionSeeds(remote)) {
     const isWorkspace = seed.customType === REMOTE_WORKSPACE_ENTRY_TYPE;
     if (isWorkspace ? !stored : !state) {
@@ -101,6 +101,6 @@ export function remoteSessionOperations(remote: RemoteWorkspace, entries: readon
     throw refusal("SSH workspace is disconnected or remote routing is disabled.", 409);
   }
   const target = parseSshCommand(remote.command);
-  if (!target || (state.command !== undefined && state.command !== remote.command)) return invalid();
+  if (!target || (state.command !== undefined && !sameSshIdentity(state.command, remote.command))) return invalid();
   return createRemoteBashOperations(target, state.cwd);
 }

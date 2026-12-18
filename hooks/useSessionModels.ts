@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { agentStatusUrl, sendAgentCommand } from "@/lib/agent-client";
+import { MODEL_SCOPE_CHANGED } from "@/lib/enabled-models";
 import { missingCwdFromBody } from "@/lib/missing-cwd";
 import { clampThinkingLevel } from "@/lib/thinking-levels";
 import type { NoticeType } from "@/lib/notice-queue";
@@ -280,7 +281,11 @@ export function useSessionModels(options: SessionModelsOptions) {
     }
   }, [addNotice, currentModelOverride, isNew, loadSession, setNewSessionModel, syncLiveModel, agentRunningRef, bashRunningRef, ensuringNewSessionRef, sessionHookMountedRef, sessionIdRef, setDefaultThinkingLevel]);
 
+  // Manual loads (/reload and the default star) have no effect signal. A late
+  // response from one must not restore warnings from before a settings write.
+  const modelLoadSeq = useRef(0);
   const loadModels = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++modelLoadSeq.current;
     const modelCwd = newSessionCwd ?? session?.cwd ?? "";
     const modelsUrl = modelCwd ? `/api/models?cwd=${encodeURIComponent(modelCwd)}` : "/api/models";
     let d: ModelsResponse;
@@ -304,6 +309,7 @@ export function useSessionModels(options: SessionModelsOptions) {
       d = await res.json() as ModelsResponse;
       signal?.throwIfAborted();
     } catch (e) {
+      if (seq !== modelLoadSeq.current) return;
       if (!signal?.aborted && !(e instanceof DOMException && e.name === "AbortError")) {
         // A moved or deleted project folder is not a model problem (#1422).
         setModelsMissingCwd(cwdGone);
@@ -311,6 +317,7 @@ export function useSessionModels(options: SessionModelsOptions) {
       }
       throw e;
     }
+    if (seq !== modelLoadSeq.current) return;
     setModelsMissingCwd(typeof d.missingCwd === "string" && d.missingCwd ? d.missingCwd : null);
     setModelNames(d.models);
     setModelError(d.modelError ?? null);
@@ -481,6 +488,21 @@ export function useSessionModels(options: SessionModelsOptions) {
     reloadModelsQuietly();
   }, [addNotice, displayThinkingLevel, handleThinkingLevelChange, reloadModelsQuietly, saveDefaultPreferences]);
 
+  // A panel can close before its write settles. Also recheck a visible
+  // warning on return from another tab or a settings edit in the CLI.
+  const [scopeRevision, setScopeRevision] = useState(0);
+  const hasScopeWarning = modelScopeWarnings.length > 0;
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const refresh = () => setScopeRevision((revision) => revision + 1);
+    window.addEventListener(MODEL_SCOPE_CHANGED, refresh);
+    if (hasScopeWarning) window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener(MODEL_SCOPE_CHANGED, refresh);
+      if (hasScopeWarning) window.removeEventListener("focus", refresh);
+    };
+  }, [hasScopeWarning]);
+
   // Load the model list with bounded retries; loadModels exposes each failure.
   useEffect(() => {
     const controller = new AbortController();
@@ -499,7 +521,7 @@ export function useSessionModels(options: SessionModelsOptions) {
       }
     })();
     return () => controller.abort();
-  }, [loadModels, modelsRefreshKey]);
+  }, [loadModels, modelsRefreshKey, scopeRevision]);
 
   return {
     modelNames, modelList, modelError, modelsMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList,

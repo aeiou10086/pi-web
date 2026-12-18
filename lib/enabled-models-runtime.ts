@@ -10,6 +10,7 @@ import {
 import {
   computeEnabledModelsState,
   modelRefProvider,
+  type DeletedModel,
   type EnabledModelsInput,
   type EnabledModelsModelView,
   type EnabledModelsProviderView,
@@ -65,6 +66,41 @@ export async function resolvePatternMatches(
     });
   }
   return resolutions;
+}
+
+/**
+ * Unlike prune, a save only retires patterns that lost their last match to
+ * an explicit deletion. Test the old spelling against the removed identities
+ * (before renames), and the new spelling against the surviving catalog. Even
+ * signed-out models count as survivors. The SDK handles bare ids, globs and
+ * pins; an invalid suffix that it tolerates with a warning is not a clean hit.
+ */
+export async function removeDeletedModelPatterns(
+  input: EnabledModelsInput,
+  original: readonly string[],
+  deleted: readonly DeletedModel[],
+  catalog: readonly Model<Api>[],
+): Promise<EnabledModelsInput> {
+  if (!deleted.length) return input;
+  const removed = { getAvailable: async () => deleted } as ModelRuntime;
+  const remaining = { getAvailable: async () => catalog } as ModelRuntime;
+  const kept: PatternResolution[] = [];
+  for (const [index, resolution] of input.resolutions.entries()) {
+    if (resolution.matched.length === 0) {
+      try {
+        const { scopedModels, diagnostics } = await resolveModelScopeWithDiagnostics([original[index].trim()], removed);
+        if (scopedModels.length && !diagnostics.some((d) => d.code === "invalid-thinking-level")) {
+          const survivors = await resolveModelScopeWithDiagnostics([resolution.pattern.trim()], remaining);
+          if (!survivors.scopedModels.length) continue;
+        }
+      } catch {
+        // A pattern we cannot resolve safely still belongs to the user.
+      }
+    }
+    kept.push(resolution);
+  }
+  if (kept.length === input.resolutions.length) return input;
+  return { ...input, patterns: kept.length ? kept.map((entry) => entry.pattern) : undefined, resolutions: kept };
 }
 
 /** Glob shapes tried for a provider, shortest first. */

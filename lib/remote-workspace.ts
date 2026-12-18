@@ -213,7 +213,12 @@ export function parseSshCommand(command: string): ResolvedSshTarget | undefined 
     if (token === "-i" || token === "-p" || token === "-l") {
       const value = tokens[++index];
       if (!value) return undefined;
-      if (token === "-i") identityFile = value;
+      if (token === "-i") {
+        if (identityFile !== undefined) return undefined;
+        // pi-ssh-remote resolves ~/ relative to the host user, not the
+        // session cwd. Do not read keys or resolve arbitrary symlinks.
+        identityFile = value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
+      }
       else if (token === "-l") username = value;
       else {
         const parsedPort = toValidPort(value);
@@ -234,6 +239,16 @@ export function parseSshCommand(command: string): ResolvedSshTarget | undefined 
   username ??= "root";
   if (!validTarget(hostPart, username)) return undefined;
   return { host: hostPart, port, username, ...(identityFile ? { identityFile } : {}) };
+}
+
+/** Different versions of the picker and extension serialize -i and -p
+ * differently. Never compare just the workspace key: it omits the key file. */
+export function sameSshIdentity(left: unknown, right: unknown): boolean {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const a = parseSshCommand(left);
+  const b = parseSshCommand(right);
+  return !!a && !!b && a.host.toLowerCase() === b.host.toLowerCase()
+    && a.port === b.port && a.username === b.username && a.identityFile === b.identityFile;
 }
 
 export async function resolveRemoteHome(target: ResolvedSshTarget): Promise<string> {

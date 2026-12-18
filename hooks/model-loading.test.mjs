@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { jiti, refusal, renderHook, renderSession, settle } from "./__fixtures__/agent-session-harness.mjs";
+import { deferred, jiti, refusal, renderHook, renderSession, settle } from "./__fixtures__/agent-session-harness.mjs";
 
 // useSessionModels loads the folder's model list on mount, and again for each
 // modelsRefreshKey, retrying a failed load after 2, 5 and 10 seconds. The hook is
 // rendered on the hook shim against a stub `fetch`, with mocked timers for the waits.
 
+const { MODEL_SCOPE_CHANGED } = await jiti.import("@/lib/enabled-models");
 const { useSessionModels } = await jiti.import("../useSessionModels.ts");
 
 // useSessionModels' MODELS_RETRY_DELAYS_MS.
@@ -146,6 +147,41 @@ test("a model load that succeeds never clears the folder a refused prompt report
   assert.equal(loads(), before + 1);
   assert.equal(session.hook.result.modelError, null);
   assert.equal(session.hook.result.missingCwd, "/old/app");
+});
+
+test("an open session rechecks the committed scope after Settings closed and on return from a CLI edit", async (t) => {
+  const warning = 'No models match pattern "gone/one"';
+  const list = { models: {}, modelList: [], modelScopeWarnings: [warning] };
+  const session = await renderSession(t, { server: { models: list } });
+  // Closing Settings can race a delayed resync; this read still sees the old setting.
+  session.rerender({ modelsRefreshKey: 1 });
+  await session.step();
+  assert.deepEqual(session.hook.result.modelScopeWarnings, [warning]);
+  const refresh = async (event) => {
+    window.dispatchEvent(new Event(event));
+    session.hook.flush();
+    await session.step();
+  };
+  session.server.models = { ...list, modelScopeWarnings: ['No models match pattern "real-typo"'] };
+  await refresh(MODEL_SCOPE_CHANGED);
+  assert.deepEqual(session.hook.result.modelScopeWarnings, session.server.models.modelScopeWarnings);
+  session.server.models = { models: {}, modelList: [] };
+  await refresh("focus");
+  assert.deepEqual(session.hook.result.modelScopeWarnings, []);
+  assert.deepEqual(session.commands(), [], "refreshing diagnostics never changes the live model");
+});
+
+test("a late manual reload cannot restore scope warnings after a newer settings read", async (t) => {
+  const late = deferred();
+  let count = 0;
+  const state = await setup(t, () => ++count === 2 ? late.promise : Response.json({ models: {}, modelList: [] }));
+  const manual = state.result().loadModels();
+  state.refresh();
+  await state.step();
+  late.resolve(Response.json({ models: {}, modelScopeWarnings: ['No models match pattern "old"'] }));
+  await manual;
+  await state.step();
+  assert.deepEqual(state.result().modelScopeWarnings, []);
 });
 
 test("cancelling model loads prevents state writes and further retries", async (t) => {

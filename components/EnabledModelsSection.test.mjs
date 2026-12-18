@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createJiti } from "jiti";
+import React from "react";
+import * as shim from "../hooks/__fixtures__/react-hook-shim.mjs";
 
-const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const {
   enabledModelsBulkActions,
   enabledModelsProviderToggle,
@@ -38,6 +40,42 @@ function view(models, overrides = {}) {
     ...overrides,
   };
 }
+
+test("a queued resync waits for the write and notifies open chats even after Settings closes", async (t) => {
+  for (const key of ["useState", "useRef", "useCallback", "useEffect"]) t.mock.method(React, key, shim[key]);
+  const { useEnabledModels } = await jiti.import("./EnabledModelsSection.tsx");
+  const { MODEL_SCOPE_CHANGED } = await jiti.import("@/lib/enabled-models");
+  const savedWindow = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = savedWindow; });
+  const requests = [];
+  let notifications = 0;
+  window.addEventListener(MODEL_SCOPE_CHANGED, () => { notifications++; });
+  const reply = () => Response.json(view([entry("one", true)]));
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    if (!init.body) return reply();
+    return new Promise((resolve) => requests.push({ body: JSON.parse(init.body), resolve }));
+  });
+  const step = () => new Promise((resolve) => setImmediate(resolve));
+  const hook = shim.renderHook(useEnabledModels, "/project");
+  await step();
+  hook.flush();
+  const deleted = [{ provider: "relay", id: "removed" }];
+  hook.result.clearScope();
+  const saved = hook.result.resync([], [], deleted);
+  hook.unmount();
+  await step();
+  assert.deepEqual(requests.map((request) => request.body.op), ["clear"]);
+  assert.equal(notifications, 0);
+  requests[0].resolve(reply());
+  await step();
+  assert.equal(notifications, 1);
+  assert.deepEqual(requests[1].body, { cwd: "/project", op: "resync", renames: [], modelRenames: [],
+    fullyEnabled: ["anthropic"], deletedModels: deleted });
+  requests[1].resolve(reply());
+  await saved;
+  assert.equal(notifications, 2);
+});
 
 test("the filter matches model ids and display names", () => {
   const models = [entry("sonnet", true), entry("opus", false)];

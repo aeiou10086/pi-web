@@ -9,6 +9,7 @@ import {
   renameModelPatterns,
   renameProviderPatterns,
   setModelsEnabled,
+  type DeletedModel,
   type EnabledModelsEdit,
   type ProviderRename,
 } from "@/lib/enabled-models";
@@ -19,6 +20,7 @@ import {
   customProviderIds,
   modelRef,
   readEnabledModelsSettings,
+  removeDeletedModelPatterns,
   writeEnabledModels,
   type EnabledModelsView,
 } from "@/lib/enabled-models-runtime";
@@ -109,6 +111,7 @@ interface EnabledModelsRequest {
   refs?: unknown;
   renames?: unknown;
   modelRenames?: unknown;
+  deletedModels?: unknown;
   fullyEnabled?: unknown;
   enabled?: unknown;
 }
@@ -123,6 +126,11 @@ function renamePairs(value: unknown): ProviderRename[] | null {
     renames.push({ from, to });
   }
   return renames;
+}
+
+function isDeletedModelList(value: unknown): value is DeletedModel[] {
+  return Array.isArray(value) && value.every((entry) => entry && typeof entry.provider === "string"
+    && entry.provider && typeof entry.id === "string" && entry.id);
 }
 
 function stringArray(value: unknown): string[] | null {
@@ -147,6 +155,7 @@ async function resyncAfterModelsConfigSave(
   options: {
     renames: readonly ProviderRename[];
     modelRenames: readonly ProviderRename[];
+    deletedModels: readonly DeletedModel[];
     fullyEnabled: readonly string[];
   },
 ): Promise<EnabledModelsEdit> {
@@ -159,6 +168,9 @@ async function resyncAfterModelsConfigSave(
     ? input
     : await buildEnabledModelsInput(renamed, context.models, { withProviderGlobs: true });
 
+  if (original && options.deletedModels.length) {
+    current = await removeDeletedModelPatterns(current, original, options.deletedModels, context.modelRuntime.getModels());
+  }
   const constrained = constrainProviderEntries(current);
   if (constrained.ok && constrained.changed) {
     current = await buildEnabledModelsInput(constrained.patterns, context.models, { withProviderGlobs: true });
@@ -222,11 +234,12 @@ export async function PUT(req: Request) {
     } else if (op === "resync") {
       const renames = renamePairs(body.renames);
       const modelRenames = renamePairs(body.modelRenames ?? []);
+      const deletedModels = body.deletedModels ?? [];
       const fullyEnabled = stringArray(body.fullyEnabled ?? []);
-      if (!renames || !modelRenames || !fullyEnabled) {
+      if (!renames || !modelRenames || !isDeletedModelList(deletedModels) || !fullyEnabled) {
         return Response.json({ error: "Invalid resync payload" }, { status: 400 });
       }
-      edit = await resyncAfterModelsConfigSave(context, input, { renames, modelRenames, fullyEnabled });
+      edit = await resyncAfterModelsConfigSave(context, input, { renames, modelRenames, deletedModels, fullyEnabled });
     } else {
       let refs: string[];
       if (op === "provider") {

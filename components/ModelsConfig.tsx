@@ -37,6 +37,7 @@ import {
   setProviderDisplayName,
   sortModelEntries,
   trackAddedModels,
+  collectDeletedModels,
   collectModelRenames,
   deleteProviderEntry,
   extendModelSelection,
@@ -2522,6 +2523,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
       draft = normalizeContextWindowOverrides(draft);
       checkProviderEntries(draft);
       checkImageMaxBytes(draft);
+      const renames = [...renamesRef.current].map(([from, to]) => ({ from, to }));
+      const modelRenames = collectModelRenames(draft, savedModelIdsRef.current, renamesRef.current);
+      const deletedModels = savedConfig ? collectDeletedModels(savedConfig, draft, savedModelIdsRef.current, renamesRef.current) : [];
       checkSamplingParams(draft);
       const res = await fetch("/api/models-config", {
         method: "PUT",
@@ -2529,18 +2533,14 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
         body: JSON.stringify(draft),
       });
       await readJsonOrThrow(res);
+      // Do not announce Saved while a reload could still see the old scope.
+      await enabledModels.resync(renames, modelRenames, deletedModels);
       setSavedOk(true);
       setSavedConfig(draft);
       setTimeout(() => setSavedOk(false), 2000);
-      // models.json just changed under the switches: providers may have been
-      // renamed, models added, deleted or renamed. Re-verify the stored
-      // patterns against the new catalog and re-read.
-      const renames = [...renamesRef.current].map(([from, to]) => ({ from, to }));
-      const modelRenames = collectModelRenames(draft, savedModelIdsRef.current, renamesRef.current);
       savedProvidersRef.current = new Set(Object.keys(draft.providers ?? {}));
       savedModelIdsRef.current = savedModelIds(draft);
       renamesRef.current.clear();
-      enabledModels.resync(renames, modelRenames);
       // Runtime names follow the saved ids and `name`s. Until they arrive, the old runtime
       // name still equals the old saved `name`, so both move together.
       const nextSavedNames = savedProviderNames(draft);
@@ -2557,7 +2557,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     } finally {
       setSaving(false);
     }
-  }, [applyProviderRename, config, enabledModels, loadError, modelIdError, providerNameDraft, refreshAuthProviders, t]);
+  }, [applyProviderRename, config, enabledModels, loadError, modelIdError, providerNameDraft, refreshAuthProviders, savedConfig, t]);
 
   const providers = Object.entries(config.providers ?? {}).filter(([id, entry]) => {
     if (!isOverridesOnly(entry) || savedNames.has(id)) return true;
@@ -2874,7 +2874,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
           <ConfigButton
             variant="primary"
             onClick={handleSave}
-            disabled={saving || savedOk || loadError !== null || modelIdError !== null}
+            disabled={saving || savedOk || enabledModels.pending !== null || loadError !== null || modelIdError !== null}
             className={savedOk ? "is-success" : undefined}
           >
             {savedOk && (

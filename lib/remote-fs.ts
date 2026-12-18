@@ -6,7 +6,7 @@ import { samePath } from "./paths";
 import { isRemoteStoragePath, remoteStorageRoot } from "./remote-storage";
 import {
   buildRemoteWorkspaceKey, parseSshCommand, quotePosixShellArg, readRemoteWorkspaceSidecar,
-  remoteAnchorDir, runRemoteCommand, type ResolvedSshTarget,
+  remoteAnchorDir, runRemoteCommand, sameSshIdentity, type ResolvedSshTarget,
 } from "./remote-workspace";
 import { listAllSessions } from "./session-reader";
 import { decodeTextPreviewChunk } from "./text-preview";
@@ -48,7 +48,7 @@ export async function resolveRemoteFile(localPath: string, sessionId?: string | 
     // Legacy sessions predate the sidecar. Never ignore a corrupt sidecar.
     const remote = sidecar ? readRemoteWorkspaceSidecar(anchor)
       : (source && source.remoteWorkspace) || (await listAllSessions()).find((s) => s.remoteWorkspace && samePath(s.cwd, anchor))?.remoteWorkspace;
-    if (source && (source.remoteWorkspace?.command !== remote?.command
+    if (source && (!sameSshIdentity(source.remoteWorkspace?.command, remote?.command)
       || source.remoteWorkspace?.workspaceKey !== remote?.workspaceKey)) throw new RemoteIoError();
     if (!remote || !samePath(remoteAnchorDir(remote.workspaceKey), anchor)) throw new RemoteIoError();
     const target = parseSshCommand(remote.command);

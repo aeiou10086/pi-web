@@ -1,3 +1,5 @@
+import type { DeletedModel } from "@/lib/enabled-models";
+
 export interface CompatEntry {
   compat?: Record<string, unknown>;
 }
@@ -276,6 +278,30 @@ export function collectModelRenames(
     });
   }
   return renames;
+}
+
+/**
+ * A saved slot survives moves and renames, but not deletion. Compare against
+ * the last save, not the runtime's available (signed-in) providers. Keep the
+ * original spelling so the server can check the pre-rename scope patterns.
+ */
+export function collectDeletedModels(
+  saved: ModelsConfigDraft,
+  draft: ModelsConfigDraft,
+  slots: Map<string, (string | null)[]>,
+  providerRenames: Map<string, string>,
+): DeletedModel[] {
+  const deleted: DeletedModel[] = [];
+  for (const [provider, entry] of Object.entries(saved.providers ?? {})) {
+    const current = providerRenames.get(provider) ?? provider;
+    const retained = new Set(slots.get(current));
+    // Deleting and re-adding an id in the same draft keeps its reference.
+    for (const model of draft.providers?.[current]?.models ?? []) retained.add(model.id);
+    for (const { id } of entry.models ?? []) {
+      if (id && !retained.has(id)) deleted.push({ provider, id });
+    }
+  }
+  return deleted;
 }
 
 /** What the panel remembers between saves to tell renames from edits. */

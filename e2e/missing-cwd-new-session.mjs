@@ -82,8 +82,11 @@ export async function checkMissingCwdNewSession({ browser, base, artifacts, fixt
     const nextFrames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const newButton = page.locator(".sidebar-new-button");
     const picker = page.getByRole("dialog", { name: "Select directory" });
-    const selectedHref = () => page.evaluate(() =>
-      document.querySelector("#session-sidebar-panel-sessions .session-tree-main[aria-current='true']")?.getAttribute("href") ?? null);
+    // The selected row can mount a tick after the sessions list settles on a
+    // slow runner, so poll for the expected href instead of reading once.
+    const selectedHref = (expected) => page.waitForFunction(
+      (href) => (document.querySelector("#session-sidebar-panel-sessions .session-tree-main[aria-current='true']")?.getAttribute("href") ?? null) === href,
+      expected, { timeout: 15_000 });
     const showSessions = async () => {
       const show = page.getByRole("button", { name: "Show sidebar", exact: true });
       if (await show.isVisible()) await show.click();
@@ -130,7 +133,7 @@ export async function checkMissingCwdNewSession({ browser, base, artifacts, fixt
       await picker.waitFor({ state: "detached" });
       assert.equal(page.url(), url, "Cancel leaves the open session alone");
       await page.getByText(session.answer, { exact: true }).waitFor();
-      assert.equal(await selectedHref(), `?session=${session.id}`);
+      await selectedHref(`?session=${session.id}`);
       if (!mobile && opener) {
         await page.waitForFunction(() => document.activeElement !== document.body);
         assert.ok(await focused(opener), "focus goes back to the control that opened the picker");
@@ -148,7 +151,7 @@ export async function checkMissingCwdNewSession({ browser, base, artifacts, fixt
 
       // A removed plain project folder: New asks for a folder instead.
       await open(fixture.plain);
-      assert.equal(await selectedHref(), `?session=${fixture.plain.id}`);
+      await selectedHref(`?session=${fixture.plain.id}`);
       assert.equal(await newButton.getAttribute("title"), `${fixture.plain.cwd} no longer exists. Choose a folder for a new session`);
       assert.equal(await newButton.isEnabled(), true);
       await newButton.click();

@@ -10,9 +10,18 @@ import { createJiti } from "jiti";
 // Real react-dom renders here: the queue's rebase is what has to be exercised.
 
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+
+// React's CJS entry picks its build from NODE_ENV at require time, and only the
+// development build exports React.act. hosts that export NODE_ENV=production
+// (the pi-web dashboard agent does) therefore leave React.act undefined here,
+// which looked like a test-ordering flake (2026-12-19). Pin the development
+// build for these imports, then restore the ambient value.
+const savedNodeEnv = process.env.NODE_ENV;
+process.env.NODE_ENV = "development";
 const React = await jiti.import("react");
 const { createRoot } = await jiti.import("react-dom/client");
 const { useDropReadMarks } = await jiti.import("./useDropReadMarks.ts");
+process.env.NODE_ENV = savedNodeEnv;
 
 // What createRoot and a commit read of the DOM when the tree renders nothing.
 function fakeContainer() {

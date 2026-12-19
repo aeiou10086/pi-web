@@ -173,7 +173,12 @@ try {
   const base = `http://127.0.0.1:${port}`;
   server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), mode, "-H", "127.0.0.1", "-p", String(port)], {
     cwd: root,
-    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1" },
+    // Zero disables only the default extension-UI deadline
+    // (resolveExtensionUiTimeoutMs), never a timeout an extension passes
+    // itself. Without it, CI runners (env unset) give the dialog fixture's
+    // input without an explicit timeout the default 60s "expires in" countdown
+    // that this machine's shell never has.
+    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1", PI_WEB_EXTENSION_UI_TIMEOUT_MS: "0" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.once("error", (error) => { serverError = error; });

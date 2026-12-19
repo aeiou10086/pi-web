@@ -42,6 +42,8 @@ export type EventStreamGraceCheck = "keep" | "poll" | "close";
 export interface UseSessionEventStreamOptions {
   /** The session the page has selected (`session?.id`). */
   selectedSessionId: string | null | undefined;
+  /** The sidebar poll can see a run start and finish before the first handshake. */
+  sessionRunning?: boolean;
   /** Nothing under way in the page: no run, `!` command, compaction or open extension UI. */
   idle: boolean;
   /** The session the page acts on: the selected one, or a fresh composer's. */
@@ -62,8 +64,8 @@ export interface UseSessionEventStreamOptions {
    * nothing then. A throw checks again later.
    */
   checkGraceEnd: (sid: string, isCurrent: () => boolean) => Promise<EventStreamGraceCheck>;
-  /** A released stream opened again, or a dropped one reconnected: read what it missed. */
-  onReattached: (sid: string) => void;
+  /** Read what a delayed first handshake, a released stream or a dropped one missed. */
+  onReattached: (sid: string, reason: "initial" | "released" | "resumed") => void;
   /** Registers the debug panel's reader of this page's stream and lease. */
   onDebugSnapshotReaderChange?: (reader: (() => DebugClientSession) | null) => void;
 }
@@ -80,6 +82,7 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
   callbacksRef.current = options;
 
   const eventConnectionRef = useRef<AgentEventConnection | null>(null);
+  const firstHandshakeRef = useRef<{ sid: string; running: boolean; missed: boolean; finish: () => void } | null>(null);
   const graceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const graceGenerationRef = useRef(0);
   const graceActiveRef = useRef(false);
@@ -122,12 +125,21 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
         sid,
       )),
       // The wire boundary: the stream's JSON is the server's `AgentWireEvent`.
-      onEvent: (event) => callbacksRef.current.onEvent(event),
+      onEvent: (event) => {
+        callbacksRef.current.onEvent(event);
+        const pending = firstHandshakeRef.current;
+        if (event.type !== "connected" || !pending || pending.sid !== event.sessionId) return;
+        pending.finish();
+        if (pending.missed && sessionHookMountedRef.current && sessionIdRef.current === pending.sid
+          && sessionPropIdRef.current === pending.sid && !endedSessionRef.current) {
+          callbacksRef.current.onReattached(pending.sid, "initial");
+        }
+      },
       // A dropped stream lost every event sent until it reconnected: a tool's
       // result, whole assistant messages, a run that settled. Read them as a
       // released stream that opens again does.
       onResumed: (sid) => {
-        if (sessionHookMountedRef.current && sessionIdRef.current === sid) callbacksRef.current.onReattached(sid);
+        if (sessionHookMountedRef.current && sessionIdRef.current === sid) callbacksRef.current.onReattached(sid, "resumed");
       },
       shouldMaintain: wantsEventStream,
       readinessTimeoutMs: EVENT_STREAM_READY_TIMEOUT_MS,
@@ -175,14 +187,36 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
     // and the selected session never opens its event stream.
     sessionHookMountedRef.current = true;
     releasedRef.current = false;
+    // A budget reservation isn't a live stream. Before the first connected,
+    // even a whole turn can go by without AgentEventConnection ever losing a
+    // ready stream (so no onResumed). Keep ordinary fast mounts single-read.
+    const finish = () => {
+      clearTimeout(slow);
+      window.removeEventListener("focus", markGap);
+      firstHandshakeRef.current = null;
+    };
+    const pending = { sid, running: !!callbacksRef.current.sessionRunning, missed: false, finish };
+    firstHandshakeRef.current = pending;
+    const markGap = () => { pending.missed = true; };
+    window.addEventListener("focus", markGap, { once: true });
+    // A slot can also become available without a focus change. Count a wait
+    // as long as a reconnect backoff as a gap, even between running polls.
+    const slow = setTimeout(markGap, EVENT_STREAM_RECONNECT_DELAY_MS);
     maintainEventsConnected(sid);
     return () => {
+      finish();
       // Read at cleanup, not at mount: once the one connection serves another
       // session, closing it would cut that session's stream.
       // eslint-disable-next-line react-hooks/exhaustive-deps
       if (sessionIdRef.current === sid) eventConnectionRef.current?.close("deselected");
     };
   }, [maintainEventsConnected, selectedSessionId, sessionHookMountedRef, sessionIdRef]);
+
+  const running = !!options.sessionRunning;
+  useEffect(() => {
+    const pending = firstHandshakeRef.current;
+    if (pending && running !== pending.running) pending.missed = true;
+  }, [running]);
 
   // A session left mid-run (the page moved to a fresh composer) keeps its stream
   // for EVENT_STREAM_IDLE_GRACE_MS after the run, for extension follow-ups; then
@@ -376,8 +410,9 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
     reattachDebugRef.current = { count: reattachDebugRef.current.count + 1, lastAt: Date.now(), lastReason: reason };
     setReattachCount((count) => count + 1);
     if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || sessionPropIdRef.current !== sid) return;
+    firstHandshakeRef.current?.finish(); // This explicit reattach already reads the gap.
     maintainEventsConnected(sid);
-    callbacksRef.current.onReattached(sid);
+    callbacksRef.current.onReattached(sid, "released");
   }, [endedSessionRef, maintainEventsConnected, sessionHookMountedRef, sessionIdRef, sessionPropIdRef]);
 
   // The page keeps its selected session alive with a lease renewal every
@@ -403,6 +438,7 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
     leaseDebug.renewStartedAt = Date.now();
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
+      if (firstHandshakeRef.current?.sid === sid) firstHandshakeRef.current.missed = true;
       reattachEventStream(sid, "visible");
       // A frozen background page renewed nothing; coming back renews at once.
       void renew();

@@ -207,6 +207,11 @@ try {
         return Number((await text()).match(new RegExp(`${label}:\\d+ (\\d+)`))[1]);
       };
       assert.equal(await xtermFontSize(), "13px");
+      // Ensure the new, narrower viewport has to reflow wrapped scrollback.
+      // With a short prompt and an almost empty terminal an off-screen refit
+      // can leave xterm behind the live tail without this test noticing.
+      await run("for n in {1..72}; do printf '%03d %090d\\n' \"$n\" 0; done; echo WRAP_\"READY\"");
+      await waitOutput("WRAP_READY");
       const columnsBefore = await ptyColumns("COLS_BEFORE");
       fontConnections.length = 0;
       page.on("request", trackFontConnections);

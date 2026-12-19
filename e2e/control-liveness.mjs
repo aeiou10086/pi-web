@@ -120,6 +120,51 @@ async function waitForPair(page) {
   }, null, { timeout: 5500, polling: 50 });
 }
 
+// The first foreground chat can be a side chat. When it closes, the main
+// chat must not pin the borrowed panel slot or need a fresh handshake.
+async function checkPanelHandoff(context, withLocks) {
+  const shared = await context.newPage();
+  const front = await context.newPage();
+  await prepare(shared, withLocks);
+  await prepare(front, withLocks);
+  await focus(front);
+  if (withLocks) {
+    await shared.evaluate(() => window.subscribe());
+    await waitForPair(shared);
+  }
+  await front.evaluate(async () => {
+    const { reserveStream } = await import('/stream-budget');
+    window.handshakes = [];
+    window.attach = (kind, label) => reserveStream(kind, () => {
+      const source = new EventSource('/stream');
+      source.onmessage = () => window.handshakes.push(label);
+      return () => source.close();
+    });
+    window.closeSide = window.attach('agent', 'side');
+  });
+  const waitFor = label => front.waitForFunction(name => window.handshakes.includes(name), label, { timeout: 5000 });
+  await waitFor('side');
+  await front.evaluate(() => { window.closeMain = window.attach('agent', 'main'); });
+  await waitFor('main');
+  const expected = withLocks ? 4 : 2;
+  await waitForCount(expected);
+  await front.evaluate(() => {
+    window.closeTerminal = window.attach('panel', 'terminal');
+    window.closeSide();
+  });
+  await waitFor('terminal');
+  await waitForCount(expected);
+  await front.evaluate(() => window.controls());
+  assert.deepEqual(commands.splice(0).sort(), ['abort', 'steer']);
+  assert.deepEqual(await front.evaluate(() => window.handshakes), ['side', 'main', 'terminal']);
+  await front.evaluate(() => { window.closeMain(); window.closeTerminal(); });
+  if (withLocks) await shared.evaluate(() => { window.agent.close(); window.releasePanel(); });
+  await waitForCount(0);
+  assert.ok(peak <= expected, `handoff exceeded budget: ${peak}`);
+  await Promise.all([shared.close(), front.close()]);
+  console.log('PASS: borrowed slot returned without reconnecting main chat', { withLocks });
+}
+
 async function exercise(context, withLocks) {
   const tabs = [];
   // Load everything before competing for the origin's connection pool.
@@ -185,6 +230,7 @@ try {
     const context = await browser.newContext();
     try {
       await exercise(context, withLocks);
+      await checkPanelHandoff(context, withLocks);
     } finally {
       await context.close();
     }

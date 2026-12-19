@@ -929,6 +929,7 @@ export const ruLocale: LocalePlugin = {
     "terminal.darkTheme": "Переключить терминал на тёмную тему",
     "terminal.extraKeys": "Клавиши терминала",
     "terminal.paste": "Вставить",
+    "terminal.confirmMultilinePaste": "Часть истории терминала отсутствует. При вставке нескольких строк команды могут выполниться сразу. Всё равно вставить?",
     "terminal.connecting": "Подключение",
     "terminal.ready": "Подключено",
     "terminal.exited": "Терминал закрыт",

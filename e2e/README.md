@@ -94,6 +94,20 @@ Coverage:
   folder that exists start at once. No session is created.
 - The production assistant header keeps its height and numeric columns when streaming metrics appear, update and disappear. Static component renders cover digit boundaries with proportional and monospace fonts, without a live model. Run this check alone with `node e2e/streaming-metrics.mjs` (1280, 390 and 320px).
 
+### Refresh, connection budget and terminal regressions
+
+Use the bundled Playwright Chromium in an isolated checkout with no real user data. The refresh and terminal scripts below need a production build. They start their own loopback servers, not the running Pi Web instance.
+
+```sh
+node e2e/session-refresh.mjs
+node e2e/control-liveness.mjs
+PIWEB_TEST_PRODUCTION=1 E2E_ONLY=basic node e2e/terminal.mjs
+```
+
+- The refresh suite holds the first event stream behind focus and changes the detail snapshot. The first handshake must show the newer message without a user command. It also fails both the initial detail and catalogue once and checks that the original link recovers.
+- The connection suite fills all HTTP/1.1 slots, then closes the first of two foreground chats. A waiting terminal must acquire the borrowed panel slot without reconnecting the surviving chat. It runs with native Web Locks and with the fallback.
+- The terminal suite changes the font with wrapped scrollback in a hidden panel and checks a fresh response from the resized PTY. The lifecycle tests in `components/TerminalPanel.lifecycle.test.mjs` additionally drive xterm's parser with an unfinished replay, paste and input, and out-of-order exit/resize responses.
+
 Model prompts, live model streaming, and agent execution are outside this suite.
 Failures save a screenshot, Playwright trace, and server log under
 `test-results/e2e/`; CI uploads that directory. Open a trace with

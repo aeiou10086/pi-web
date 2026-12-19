@@ -929,6 +929,7 @@ export const koLocale: LocalePlugin = {
     "terminal.darkTheme": "터미널을 다크 테마로 전환",
     "terminal.extraKeys": "터미널 보조 키",
     "terminal.paste": "붙여넣기",
+    "terminal.confirmMultilinePaste": "터미널 기록의 일부가 누락되었습니다. 여러 줄을 붙여넣으면 명령이 즉시 실행될 수 있습니다. 그래도 붙여넣으시겠습니까?",
     "terminal.connecting": "연결 중",
     "terminal.ready": "연결됨",
     "terminal.exited": "터미널 종료됨",

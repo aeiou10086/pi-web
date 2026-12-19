@@ -9,13 +9,14 @@ import { setTerminalTheme, useTerminalTheme } from "@/hooks/useTerminalTheme";
 import { subscribeFontPreferences } from "@/hooks/useFontPreferences";
 import { readFontWeight } from "@/lib/font-preferences";
 import { createTerminalWriter, requestTerminalAttachment, terminalRequest } from "@/lib/terminal-client";
+import { attachTerminalInput, fitTerminal } from "@/lib/terminal-xterm";
 import { isRemoteIoPath } from "@/lib/remote-io-path";
 import { reserveStream } from "@/lib/stream-budget";
 import { pageId, trackEventSource } from "@/lib/page-debug";
 import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import type { TerminalEvent } from "@/lib/terminal-manager";
 import { TERMINAL_XTERM_THEMES } from "@/lib/terminal-theme";
-import { attachTouchPaste, canReadClipboard, keepPasteOutOfTextarea } from "@/lib/terminal-touch-paste";
+import { attachTouchPaste, canReadClipboard, keepPasteOutOfTextarea, TOUCH_PASTE_HELD_CLASS } from "@/lib/terminal-touch-paste";
 import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
 import type { TerminalTab } from "./terminal-tab-state";
 
@@ -42,8 +43,8 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
   const startRef = useRef<Promise<void>>(Promise.resolve());
   const writerRef = useRef<ReturnType<typeof createTerminalWriter> | null>(null);
   const activateRef = useRef<(() => () => void) | null>(null);
-  const callbacksRef = useRef({ onClosed, onCloseError });
-  callbacksRef.current = { onClosed, onCloseError };
+  const callbacksRef = useRef({ onClosed, onCloseError, t });
+  callbacksRef.current = { onClosed, onCloseError, t };
   const [status, setStatus] = useState<"connecting" | "ready" | "exited" | "error">("connecting");
   const [error, setError] = useState<string | null>(null);
   const [exitCode, setExitCode] = useState<number | null>(null);
@@ -65,12 +66,8 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     terminal.input(sequence, true);
   };
 
-  // The extra keys' Paste key. iOS shows its own Paste button first; dismissing it rejects.
-  const pasteFromClipboard = () => {
-    void navigator.clipboard.readText().then((text) => {
-      if (text) terminalRef.current?.paste(text);
-    }, () => {});
-  };
+  const pasteRef = useRef<(() => void) | null>(null);
+  const pasteFromClipboard = () => pasteRef.current?.();
 
   useEffect(() => {
     const container = containerRef.current;
@@ -89,11 +86,10 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     // Each connection's first output is history: what the shell printed before this page
     // connected. xterm answers the questions in it again (cursor position, colours, device
     // attributes) and the programs that asked have gone, so the shell would take the answers
-    // as typing. Nothing xterm emits is sent while history is being drawn. A shell this panel
+    // as typing. Only user input passes while history is being drawn. A shell this panel
     // just started has had no page yet: it may still be waiting for the answer (fish 4.1+ asks
     // for the device attributes at startup), so its first output is answered.
     let awaitingHistory = false;
-    let drawingHistory = 0;
     setStatus("connecting");
     setError(null);
     setExitCode(null);
@@ -133,37 +129,69 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       return true;
     });
 
-    const writer = createTerminalWriter(id, (reason) => {
-      if (disposed) return;
+    const failInput = (reason: Error) => {
+      if (disposed || exited) return;
       inputFailed = true;
+      input.cancel();
       terminal.options.disableStdin = true;
       setError(reason.message);
       setStatus("error");
-    });
-    writerRef.current = writer;
-    // During a history write, xterm also emits automatic replies. Only an
-    // actual keystroke has an onKey immediately before its onData.
-    let keyboard = false;
-    const onKey = terminal.onKey(() => {
-      keyboard = true;
-      queueMicrotask(() => { keyboard = false; });
-    });
-    const onData = terminal.onData((data) => {
-      // The ordered POST writer belongs to this PTY, not the output socket.
-      // Accept the first key even before the new EventSource opens. Never
-      // forward xterm's own answers to replayed history or a hidden panel.
-      if (activePanel && (connected || parked) && !exited && !inputFailed && (!drawingHistory || keyboard)
-        && container.offsetWidth && container.offsetHeight) {
-        writer.write(applyTerminalModifiers(data, consumeModifiers()));
-      }
-    });
-    const fitAndResize = () => {
-      if (!container.offsetWidth || !container.offsetHeight) return;
-      fit.fit();
     };
-    const onResize = terminal.onResize(({ cols, rows }) => {
-      if (!connected || exited || inputFailed) return;
-      writer.resize(Math.max(2, cols), Math.max(2, rows));
+    const writer = createTerminalWriter(id, failInput);
+    writerRef.current = writer;
+    // A parked tab already verified this PTY. Its first key need not wait
+    // for the output socket, but a paste must wait for xterm's current modes.
+    const canSend = () => activePanel && (connected || parked) && !exited && !inputFailed
+      && !terminal.options.disableStdin && !!container.offsetWidth && !!container.offsetHeight;
+    const input = attachTerminalInput(terminal, canSend, writer.write,
+      data => applyTerminalModifiers(data, consumeModifiers()),
+      () => window.confirm(callbacksRef.current.t("terminal.confirmMultilinePaste")),
+    );
+    pasteRef.current = () => {
+      if (canSend()) input.paste(navigator.clipboard.readText());
+    };
+    const interceptPaste = (event: ClipboardEvent) => {
+      const text = event.clipboardData && input.capturePaste(event.clipboardData);
+      if (text == null) return;
+      // Capture before xterm normalizes newlines and applies the old mode.
+      event.preventDefault();
+      event.stopPropagation();
+      terminal.element?.classList.remove(TOUCH_PASTE_HELD_CLASS);
+      if (canSend()) input.paste(text);
+    };
+    container.addEventListener("paste", interceptPaste, true);
+    let fitOnRender = false;
+    let needsInitialResize = false;
+    const resizePty = () => {
+      if (disposed || !connected || exited || inputFailed || fitOnRender) return;
+      writer.resize(Math.max(2, terminal.cols), Math.max(2, terminal.rows));
+      // A newly visible panel may still be using its pre-hide dimensions.
+      // Commands sent at ready must follow the resize in the same PTY queue.
+      if (needsInitialResize) {
+        needsInitialResize = false;
+        setStatus("ready");
+      }
+    };
+    const onResize = terminal.onResize(resizePty);
+    // The closed desktop panel clips a full-width host. xterm pauses rendering
+    // there, so fitting against its old canvas height can turn reflow into a
+    // scroll up. Wait for its first visible render, not merely a nonzero width.
+    const fitAndResize = () => {
+      if (!activePanel || !container.offsetWidth || !container.offsetHeight) {
+        fitOnRender = true;
+        return;
+      }
+      if (fitOnRender) {
+        terminal.refresh(0, terminal.rows - 1);
+        return;
+      }
+      fitTerminal(terminal, () => fit.fit());
+      if (needsInitialResize) resizePty();
+    };
+    const onRender = terminal.onRender(() => {
+      if (!fitOnRender || !activePanel) return;
+      fitOnRender = false;
+      fitAndResize();
     });
     refitRef.current = fitAndResize;
     const resizeObserver = new ResizeObserver(fitAndResize);
@@ -178,6 +206,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     const unsubscribeFonts = subscribeFontPreferences(updateFont);
 
     const disconnect = () => {
+      input.cancel();
       parked = connected = false;
       terminal.options.disableStdin = true;
       releaseSlot?.();
@@ -188,41 +217,48 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       const query = new URLSearchParams({ holder: pageId() });
       if (offset !== undefined) query.set("after", String(offset));
       events = trackEventSource("terminal", new EventSource(`/api/terminal/${encodeURIComponent(id)}/events?${query}`), cwd);
-      events.onmessage = (message) => {
-        const event = JSON.parse(message.data) as TerminalEvent;
+      const receive = (event: TerminalEvent) => {
         if (event.type === "output") {
-          const history = awaitingHistory;
+          const history = awaitingHistory || (!!event.reset && offset !== undefined);
           awaitingHistory = false;
-          if (event.reset) terminal.reset();
-          else if (offset !== undefined && event.offset <= offset) return;
-          if (history && event.data) {
-            drawingHistory += 1;
-            terminal.write(event.data, () => { drawingHistory -= 1; });
-          } else {
-            terminal.write(event.data);
-          }
+          if (event.reset) input.reset(event.offset > event.data.length);
+          else if (offset !== undefined && event.offset <= offset) return input.output("", history);
+          input.output(event.data, history);
           offset = event.offset;
         } else {
+          // The initial resize can race a retained exit snapshot in either order.
           exited = true;
+          void writer.stop();
           disconnect();
+          setError(null);
           setExitCode(event.type === "exit" ? event.exitCode : null);
           setStatus("exited");
         }
       };
+      events.onmessage = (message) => {
+        try { receive(JSON.parse(message.data) as TerminalEvent); }
+        catch (error) {
+          // A failed snapshot leaves the terminal's paste mode unknown.
+          failInput(error instanceof Error ? error : new Error(String(error)));
+          void writer.stop();
+          disconnect();
+        }
+      };
       events.onopen = () => {
         // Also runs when the browser reconnects the stream by itself.
+        if (connected) input.cancel();
         awaitingHistory = restored || reconnectKey > 0 || offset !== undefined;
         parked = false;
         connected = true;
         if (inputFailed) return;
         terminal.options.disableStdin = false;
-        setStatus("ready");
+        needsInitialResize = true;
         fitAndResize();
-        writer.resize(Math.max(2, terminal.cols), Math.max(2, terminal.rows));
         if (shouldAutofocusTerminal() && container.offsetWidth && container.offsetHeight) terminal.focus();
       };
       events.onerror = () => {
         if (disposed || exited) return;
+        input.cancel();
         parked = connected = false;
         terminal.options.disableStdin = true;
         if (events?.readyState === EventSource.CLOSED) {
@@ -233,6 +269,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       return () => {
         // Parking is not a network failure. A second park before onopen
         // must preserve input eligibility, too.
+        input.cancel();
         parked = (connected || parked) && !exited && !inputFailed;
         connected = false;
         if (events) {
@@ -249,9 +286,12 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     };
     activateRef.current = () => {
       activePanel = true;
+      if (fitOnRender) fitAndResize();
       connect();
       return () => {
         activePanel = false;
+        input.cancel();
+        fitOnRender = true;
         releaseSlot?.();
         releaseSlot = undefined;
       };
@@ -275,7 +315,8 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     const heartbeat = setInterval(() => void renew(), 30_000);
 
     startRef.current = (async () => {
-      fitAndResize();
+      // Size an empty terminal for creation before the activation effect runs.
+      if (container.offsetWidth && container.offsetHeight) fit.fit();
       // Restoration is a lookup only. Verify the PTY before even an online
       // event can attach this tab to a previous (possibly local) shell.
       const restoring = restored || reconnectKey > 0;
@@ -315,8 +356,10 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       void writer.stop();
       resizeObserver.disconnect();
       unsubscribeFonts();
-      onKey.dispose();
-      onData.dispose();
+      pasteRef.current = null;
+      container.removeEventListener("paste", interceptPaste, true);
+      input.dispose();
+      onRender.dispose();
       onResize.dispose();
       window.removeEventListener("pagehide", pageHide);
       window.removeEventListener("pageshow", pageShow);
@@ -346,7 +389,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     if (!active || tab.closing) return;
     if (shouldAutofocusTerminal()) terminalRef.current?.focus();
     return activateRef.current?.();
-  }, [active, tab.closing, id, cwd, restored, reconnectKey, consumeModifiers]);
+  }, [active, tab.closing, id, cwd, restored, sessionId, reconnectKey, consumeModifiers]);
 
   useEffect(() => {
     if (!tab.closing) return;

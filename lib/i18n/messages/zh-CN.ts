@@ -929,6 +929,7 @@ export const zhCNLocale: LocalePlugin = {
     "terminal.darkTheme": "终端切换为深色主题",
     "terminal.extraKeys": "终端按键",
     "terminal.paste": "粘贴",
+    "terminal.confirmMultilinePaste": "终端历史不完整，粘贴多行文本可能会立即执行命令。仍要粘贴吗？",
     "terminal.connecting": "连接中",
     "terminal.ready": "已连接",
     "terminal.exited": "终端已关闭",

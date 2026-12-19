@@ -48,6 +48,7 @@ import { setupPushSubscription } from "@/lib/push-client";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
 import { getInitialNavigation, linkedSessionId, withTabOpen } from "@/lib/initial-navigation";
+import { hasInitialSessionRoute } from "@/lib/initial-session";
 import { sidebarOpenAtBreakpoint, toggleSidebarOpen } from "@/lib/sidebar-open";
 import { isAnchoredFile, isRemoteIoPath } from "@/lib/remote-io-path";
 import { isSshAnchor, recalledSshKey, rememberSshKey, sshProjectLabel } from "@/lib/ssh-project";
@@ -838,17 +839,32 @@ export function AppShell() {
   // sessionStorage is empty during SSR. Applying the tab's remembered session
   // in the useState initializer made the first client tree differ from the
   // server HTML (sidebar "select project" vs ""). Restore after mount instead.
+  const tabOpenAppliedRef = useRef(false);
   useLayoutEffect(() => {
+    // Dismissing a failed explicit cwd is not a second page load.
+    if (tabOpenAppliedRef.current) return;
+    tabOpenAppliedRef.current = true;
     const next = withTabOpen(initialNavigation, getTabOpen());
     if (next === initialNavigation) return;
     setInitialNavigation(next);
     if (next.sessionId) setInitialSessionRestored(false);
   }, [initialNavigation]);
-  // Suppresses sessionKey bump in handleCwdChange during the initial URL restore
-  const suppressCwdBumpRef = useRef(false);
-  // Set when the session the URL linked to is gone: the project the sidebar
-  // adopts next keeps a fresh composer instead of restoring its last session.
-  const skipWorkspaceRestoreRef = useRef(false);
+  // One project adoption: true skips all workspace memory for a gone
+  // link; a missing tab session excludes just that id from a stale list.
+  const skipWorkspaceRestoreRef = useRef<boolean | string>(false);
+  // History can change while a tab's direct read or its fallback list is
+  // pending. Retarget before either the sidebar or the shell commits a cwd.
+  const canCommitInitialSelection = useCallback(() => {
+    // Leaving a failed cwd is explicit; its router.replace may not have landed yet.
+    if (skipWorkspaceRestoreRef.current === true) return true;
+    const current = getInitialNavigation(new URLSearchParams(window.location.search));
+    if (!current.requestedCwd && (!current.sessionId || current.sessionId === linkedSessionId(initialNavigation))) return true;
+    setInitialNavigation(current);
+    setInitialSessionRestored(!current.sessionId);
+    return false;
+  }, [initialNavigation]);
+  // Only suppress the sidebar's acknowledgement of this exact restore.
+  const suppressCwdBumpRef = useRef<string | null>(null);
   // Guards the async workspace restore so a slow response from an earlier
   // switch cannot resurrect a session into a project the user already left.
   const workspaceRestoreTokenRef = useRef(0);
@@ -856,6 +872,7 @@ export function AppShell() {
   const invalidateWorkspaceRestore = useCallback(() => {
     workspaceRestoreTokenRef.current += 1;
   }, []);
+  useEffect(() => invalidateWorkspaceRestore, [invalidateWorkspaceRestore]);
 
   // Persist every active-session transition, including new and forked sessions
   // that bypass the sidebar selection handler. Transient sessions do not yet
@@ -882,6 +899,12 @@ export function AppShell() {
     if (!requestedCwd) return;
 
     const controller = new AbortController();
+    const token = workspaceRestoreTokenRef.current;
+    const stale = () => {
+      if (controller.signal.aborted || token !== workspaceRestoreTokenRef.current) return true;
+      const current = getInitialNavigation(new URLSearchParams(window.location.search));
+      return current.sessionId !== null || (current.requestedCwd !== null && current.requestedCwd !== requestedCwd);
+    };
     setInitialCwdStatus("validating");
     setInitialCwdError(null);
 
@@ -894,7 +917,7 @@ export function AppShell() {
         setInitialCwdStatus("error");
         return;
       }
-      suppressCwdBumpRef.current = true;
+      suppressCwdBumpRef.current = requestedCwd;
       activeProjectKeyRef.current = recalledSshKey(requestedCwd) ?? requestedCwd;
       setNewSessionDraftId(`initial:${requestedCwd}`);
       setNewSessionCwd(requestedCwd);
@@ -913,6 +936,7 @@ export function AppShell() {
     })
       .then(async (response) => {
         const data = await response.json().catch(() => ({})) as { cwd?: string; error?: string };
+        if (stale()) return;
         if (!response.ok || !data.cwd) {
           missing = missingCwdFromBody(data) !== null;
           throw new Error(data.error ?? `HTTP ${response.status}`);
@@ -920,7 +944,7 @@ export function AppShell() {
 
         // The sidebar will notify us when it adopts this cwd. Avoid remounting
         // the just-created empty chat during that initial synchronization.
-        suppressCwdBumpRef.current = true;
+        suppressCwdBumpRef.current = data.cwd;
         const draftId = `initial:${requestedCwd}`;
         setNewSessionDraftId(draftId);
         activeNewSessionDraftKeyRef.current = `new:${draftId}:${data.cwd}`;
@@ -931,7 +955,7 @@ export function AppShell() {
         }
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (stale()) return;
         // The folder is gone: name it once, and forget it.
         if (missing) forgetRequestedCwd(requestedCwd, router);
         setInitialCwdError(errorMessage(error));
@@ -945,12 +969,22 @@ export function AppShell() {
   // from handleCwdChange once the outgoing context has been reset. The session
   // is looked up against the live list so a deleted or drifted session falls
   // back to the default welcome page instead of erroring.
-  const restoreWorkspaceContext = useCallback((projectKey: string, cwd: string) => {
+  const restoreWorkspaceContext = useCallback((projectKey: string, cwd: string, notFoundId?: string) => {
     const token = ++workspaceRestoreTokenRef.current;
     const lastOpenSessionId = getLastOpenSession(projectKey);
     if (!lastOpenSessionId) return;
+    if (lastOpenSessionId === notFoundId) {
+      clearLastOpen(projectKey);
+      return;
+    }
+    const originalSearch = window.location.search;
     const adopt = (d: { sessions: SessionInfo[] } | null) => {
       if (token !== workspaceRestoreTokenRef.current) return; // stale switch
+      // A switch may clear its outgoing URL. A new explicit destination,
+      // including one from browser history, wins over a lookup still in flight.
+      const search = window.location.search;
+      const url = new URLSearchParams(search);
+      if (search !== originalSearch && (url.get("session") || url.get("cwd"))) return;
       const s = d?.sessions.find((x) => x.id === lastOpenSessionId);
       if (!s) {
         // The list loaded but the remembered session is gone — forget it.
@@ -963,6 +997,11 @@ export function AppShell() {
         // Defensive: the remembered session drifted out of this workspace.
         clearLastOpen(projectKey);
         return;
+      }
+      // Local worktrees may share a project. An SSH identity never lets
+      // browser memory choose a different anchor or a remote POSIX path.
+      if (s.remoteWorkspace || projectKey.startsWith("remote:") || isSshAnchor(cwd) || isSshAnchor(s.cwd)) {
+        if (!isSshAnchor(cwd) || s.cwd !== cwd || !sshProjectLabel(projectKey) || !hasInitialSessionRoute(s)) return;
       }
       // Keep the temporary composer's draft in its cwd, even when the
       // remembered session belongs to another worktree of this project.
@@ -978,16 +1017,14 @@ export function AppShell() {
       setSelectedSession(s);
       setNewSessionCwd(null);
       setSessionKey((k) => k + 1);
-      if (new URLSearchParams(window.location.search).get("session") !== s.id) {
+      if (url.get("session") !== s.id || url.get("cwd")) {
         router.replace(`?session=${encodeURIComponent(s.id)}`, { scroll: false });
       }
+      return true;
     };
     // Fast path: the sidebar already delivered the catalogue — restore
     // without waiting on a fresh /api/sessions round trip.
-    if (sessionCatalog.length > 0) {
-      adopt({ sessions: sessionCatalog });
-      return;
-    }
+    if (sessionCatalog.length > 0) return adopt({ sessions: sessionCatalog });
     void fetch("/api/sessions")
       .then((r) => (r.ok ? (r.json() as Promise<{ sessions: SessionInfo[] }>) : null))
       .then(adopt)
@@ -1001,11 +1038,12 @@ export function AppShell() {
     projectRoot?: string | null,
     projectKey?: string | null,
   ) => {
-    invalidateWorkspaceRestore();
     const currentFreshCwd = newSessionCwd ?? activeCwd;
     setActiveCwd(cwd);
-    // Skip if cwd is null (initial mount).
+    // A null report at mount is not navigation away from a validating URL.
     if (!cwd) return;
+    invalidateWorkspaceRestore();
+    setInitialSessionRestored(true);
     const skipWorkspaceRestore = skipWorkspaceRestoreRef.current;
     skipWorkspaceRestoreRef.current = false;
     const newProject = projectKey ?? projectRoot ?? cwd;
@@ -1016,10 +1054,9 @@ export function AppShell() {
 
     // Keep the project identity in sync during the initial URL restore without
     // remounting the just-created or restored chat.
-    if (suppressCwdBumpRef.current) {
-      suppressCwdBumpRef.current = false;
-      return;
-    }
+    const restoredCwd = suppressCwdBumpRef.current;
+    suppressCwdBumpRef.current = null;
+    if (restoredCwd === cwd) return;
     // The server may hydrate a normalized key after a custom cwd is already
     // active. Updating identity for the exact same cwd is not a user switch.
     if (currentFreshCwd === cwd && currentProject !== newProject) return;
@@ -1058,9 +1095,9 @@ export function AppShell() {
       // Keep #281's project isolation, but park each workspace's file tabs
       // instead of discarding them so they return when the user switches back.
       changeFileWorkspace(currentProject, newProject);
-      // Restore the workspace we switched to: its last open session, or keep
-      // the default welcome page when none is remembered.
-      if (!skipWorkspaceRestore) restoreWorkspaceContext(newProject, cwd);
+      // A synchronous adoption already owns the URL. Don't overwrite it
+      // with the empty workspace URL below.
+      if (skipWorkspaceRestore !== true && restoreWorkspaceContext(newProject, cwd, skipWorkspaceRestore || undefined)) return;
     }
     router.replace(typeof window !== "undefined" ? window.location.pathname : "/", { scroll: false });
   }, [activeCwd, changeFileWorkspace, invalidateWorkspaceRestore, newSessionCwd, router, selectedSession, restoreWorkspaceContext]);
@@ -1102,11 +1139,8 @@ export function AppShell() {
     // On mobile, collapse the overlay drawer so the chat is revealed after pick
     // (unless the sidebar still has something to show: a fork's row and toast).
     if (isMobile && !isRestore && !options?.keepSidebarOpen) setSidebarOpen(false);
-    if (isRestore) {
-      // Suppress the redundant sessionKey bump that would come from the
-      // onCwdChange effect firing after setSelectedCwd in the sidebar
-      suppressCwdBumpRef.current = true;
-    }
+    // The sidebar acknowledges a restore by reporting the selected cwd.
+    suppressCwdBumpRef.current = isRestore ? session.cwd : null;
     // Skip router.replace when the URL already has this session — calling
     // replace in production Next.js triggers a Suspense remount loop.
     // Tab-memory restore lands on `/` and must write `?session=` so reload
@@ -1119,6 +1153,8 @@ export function AppShell() {
   const handleNewSession = useCallback((sessionId: string, cwd: string, projectKey?: string | null, options?: NewSessionOptions) => {
     noteSessionNavigation();
     invalidateWorkspaceRestore();
+    setInitialSessionRestored(true);
+    suppressCwdBumpRef.current = null;
     const draftKey = `new:${sessionId}:${cwd}`;
     // Leaving a fresh composer for another cwd parks its draft there, as a
     // workspace switch does; New in the same cwd still starts empty. The bar
@@ -1387,10 +1423,12 @@ export function AppShell() {
     router.replace(`?session=${encodeURIComponent(newSessionId)}`, { scroll: false });
   }, [handleSelectSession, invalidateWorkspaceRestore, router, hydrateSelectedSession]);
 
-  // The sidebar calls this when the initial session is not in its list.
-  const handleInitialRestoreDone = useCallback(() => {
+  // A direct 404 overrides a stale catalogue even on a bare URL. Never
+  // clear a different selection this tab or another tab has made since.
+  const handleInitialRestoreDone = useCallback((notFoundId?: string) => {
     setInitialSessionRestored(true);
-    if (initialLinkedSessionId) skipWorkspaceRestoreRef.current = true;
+    if (notFoundId) clearTabOpenSession(notFoundId);
+    skipWorkspaceRestoreRef.current = initialLinkedSessionId ? true : notFoundId ?? false;
   }, [initialLinkedSessionId]);
 
   const handleSessionDeleted = useCallback((sessionId: string, deletedIds = [sessionId]) => {
@@ -1899,6 +1937,7 @@ export function AppShell() {
         initialSessionId={initialSessionId}
         initialSessionLinked={initialLinkedSessionId !== null}
         skipInitialProjectSelection={initialNavigation.requestedCwd !== null}
+        canCommitInitialSelection={canCommitInitialSelection}
         onInitialRestoreDone={handleInitialRestoreDone}
         refreshKey={refreshKey}
         onSessionDeleted={handleSessionDeleted}

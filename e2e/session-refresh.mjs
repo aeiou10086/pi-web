@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
-import { checkAgentSearch, checkMobileControls, selectOtherInSecondTab } from "./session-refresh-controls.mjs";
+import { checkAgentSearch, checkFirstHandshake, checkInitialOutage, checkMobileControls, selectOtherInSecondTab } from "./session-refresh-controls.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const timeout = 20_000;
@@ -240,6 +240,9 @@ async function run(base, home) {
     await restore(page, base, "empty-list");
     await restore(page, base, "fallback");
     await checkMobileControls(page);
+    await page.close();
+    await checkFirstHandshake(context, base);
+    await checkInitialOutage(context, base);
     assert.deepEqual(errors, []);
     console.log("PASS: session refresh, two tabs, search and mobile toolbar");
   } finally {

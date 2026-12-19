@@ -259,7 +259,8 @@ interface Props {
   /** `initialSessionId` is the URL's `?session=`: a toast says so when it is gone. */
   initialSessionLinked?: boolean;
   skipInitialProjectSelection?: boolean;
-  onInitialRestoreDone?: () => void;
+  canCommitInitialSelection?: () => boolean;
+  onInitialRestoreDone?: (notFoundId?: string) => void;
   refreshKey?: number;
   onSessionDeleted?: (sessionId: string, deletedIds?: string[]) => void;
   selectedCwd?: string | null;
@@ -531,7 +532,7 @@ function buttonAnchor(element: HTMLElement, align: "start" | "end"): SidebarMenu
 
 export { sameIdsOr };
 
-export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSideChat, onNewSession, controlRef, onNewSessionContextChange, initialSessionId, initialSessionLinked, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onOpenFile, onFileEntryMoved, onFileEntryDeleted, onOpenTerminal, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onInsertSessionReference, onBackgroundTaskDone, hiddenFinishedSessionIds, onRunningSessionIdsChange, onSessionsChange }: Props) {
+export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSideChat, onNewSession, controlRef, onNewSessionContextChange, initialSessionId, initialSessionLinked, skipInitialProjectSelection, canCommitInitialSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, onCwdChange, onOpenFile, onFileEntryMoved, onFileEntryDeleted, onOpenTerminal, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onInsertSessionReference, onBackgroundTaskDone, hiddenFinishedSessionIds, onRunningSessionIdsChange, onSessionsChange }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
   // The session list's touch layout (tall rows, ⋯ always shown) follows a
@@ -740,7 +741,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   // The session list and who runs (hooks/useSessionCatalog.ts).
   const {
     allSessions, setAllSessions, loading, sessionDetailsLoaded, error,
-    runningSessionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
+    runningSessionIds, coveredCompletionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
     loadSessions, runningObservedAtRef, serverClockRef, currentSuppressedCompletionSessionIdsRef,
   } = useSessionCatalog({
     refreshKey,
@@ -1046,7 +1047,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     // Not forced: a run's agent_end has already invalidated the server's list,
     // and a forced rescan here, in every tab not showing that session, bumped
     // the version again and made all the others reload once more.
-    if (!loading && (completedInBackground.length > 0 || hasUnlistedRunningSession)) {
+    // Only the reload is covered. The running → idle transition still
+    // drives unread marks and notifications, even after a hidden interval.
+    if (!loading && (hasUnlistedRunningSession || completedInBackground.some((id) => !coveredCompletionIds.has(id)))) {
       void loadSessions();
     }
     if (completedWithNotifications.length > 0) {
@@ -1066,7 +1069,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
           || (previousSuppressed.has(id) && !runningSessionIds.has(id)),
       ),
     );
-  }, [runningSessionIds, subagentsActiveSessionIds, selectedSessionId, allSessions, loading, loadSessions, onBackgroundTaskDone, sendRead, currentSuppressedCompletionSessionIdsRef, runningObservedAtRef, serverClockRef]);
+  }, [runningSessionIds, coveredCompletionIds, subagentsActiveSessionIds, selectedSessionId, allSessions, loading, loadSessions, onBackgroundTaskDone, sendRead, currentSuppressedCompletionSessionIdsRef, runningObservedAtRef, serverClockRef]);
 
   // Opening a session reads it here, and everywhere once someone has looked.
   useEffect(() => {
@@ -1108,6 +1111,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
 
   const { initialRow, restoredRef } = useInitialSession({
     id: initialSessionId,
+    canCommit: canCommitInitialSelection,
     disabled: Boolean(skipInitialProjectSelection || selectedSessionId || selectedCwdProp || selectedCwd),
     sessions: allSessions,
     loading,
@@ -1115,9 +1119,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
       setSelectedCwd(target.cwd);
       onSelectSession(target, true);
     },
-    onFallback: (missing) => {
+    onFallback: (missing, notFoundId) => {
       if (missing) {
-        onInitialRestoreDone?.();
+        onInitialRestoreDone?.(notFoundId);
         if (initialSessionLinked && !error) showToast(t("sidebar.sessionNotFound"));
       }
       if (recentProjects.length > 0) setSelectedCwd(recentProjects[0].root);

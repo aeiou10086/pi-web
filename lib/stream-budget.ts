@@ -5,8 +5,35 @@ import { readHttpProtocol } from "./page-debug";
 // two shared streams, plus a foreground chat and panel. The only cross-page
 // message asks the previous foreground page to yield; no ids, URLs or data.
 type Kind = "agent" | "panel";
+type Slot = Kind | "0" | "1";
+type Holder = { kind: Kind; permit: { slot: Slot; unlock: () => void } };
 const prefix = "pi-web:sse:v1:";
-const heldHere = new Set<string>();
+const heldHere = new Map<Slot, Holder>();
+
+// A lock can outlive the subscription that acquired it. Resolve on grant, but
+// keep the Web Locks callback pending until the last holder returns the slot.
+function tryWebLock(locks: LockManager, slot: Slot): Promise<(() => void) | undefined> {
+  return new Promise((resolve, reject) => {
+    locks.request(prefix + slot, { ifAvailable: true }, (lock) => {
+      if (!lock) return resolve(undefined);
+      return new Promise<void>((unlock) => resolve(unlock));
+    }).catch(reject);
+  });
+}
+
+function returnSlot(holder: Holder) {
+  let permit = holder.permit;
+  const panel = heldHere.get("panel");
+  if (permit.slot === "agent" && panel?.kind === "agent") {
+    // Whichever chat closes first, keep the survivor's socket (and handshake)
+    // intact. Pass it the agent lock and return the borrowed panel lock instead.
+    heldHere.set("agent", panel);
+    permit = panel.permit;
+    panel.permit = holder.permit;
+  }
+  heldHere.delete(permit.slot);
+  permit.unlock();
+}
 
 function lockManager(): LockManager | undefined {
   try { return navigator.locks; } catch { return undefined; }
@@ -32,31 +59,33 @@ export function reserveStream(kind: Kind, start: () => () => void): () => void {
   const focused = () => document.visibilityState === "visible" && document.hasFocus();
   const eligible = (priority: boolean) => !disposed && !suspended && ((!priority && locks) || focused());
 
-  const trySlot = async (slot: string, priority: boolean) => {
+  const trySlot = async (slot: Slot, priority: boolean) => {
     if (heldHere.has(slot) || !eligible(priority)) return false;
-    const hold = async () => {
-      // Focus or the selected tab can change while the lock request is out.
-      if (!eligible(priority)) return;
-      foreground = priority;
-      const stop = start();
-      heldHere.add(slot);
-      await new Promise<void>((resolve) => {
-        release = () => {
-          release = undefined;
-          heldHere.delete(slot);
-          try { stop(); } finally { resolve(); }
-        };
-      });
-    };
-    if (!locks) {
-      await hold();
-      return true;
+    const unlock = locks ? await tryWebLock(locks, slot) : () => {};
+    if (!unlock) return false;
+    // Focus, selection, or the other chat may have changed during the request.
+    // Never begin a loan after the agent slot has already been returned.
+    if (!eligible(priority) || heldHere.has(slot) ||
+        (kind === "agent" && slot === "panel" && !heldHere.has("agent"))) {
+      unlock();
+      return false;
     }
-    return locks.request(prefix + slot, { ifAvailable: true }, async (lock) => {
-      if (!lock) return false;
-      await hold();
-      return true;
+    foreground = priority;
+    const holder = { kind, permit: { slot, unlock } };
+    heldHere.set(slot, holder);
+    let stop: () => void;
+    try { stop = start(); } catch (error) {
+      returnSlot(holder);
+      throw error;
+    }
+    await new Promise<void>((resolve) => {
+      release = () => {
+        release = undefined;
+        try { stop(); } finally { returnSlot(holder); resolve(); }
+      };
+      if (!eligible(priority)) release();
     });
+    return true;
   };
 
   const check = async () => {

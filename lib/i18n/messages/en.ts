@@ -929,6 +929,7 @@ export const enMessages = {
   "terminal.darkTheme": "Switch terminal to dark theme",
   "terminal.extraKeys": "Terminal keys",
   "terminal.paste": "Paste",
+  "terminal.confirmMultilinePaste": "Part of the terminal history is missing. Pasting multiple lines may run commands immediately. Paste anyway?",
   "terminal.connecting": "Connecting",
   "terminal.ready": "Connected",
   "terminal.exited": "Terminal closed",

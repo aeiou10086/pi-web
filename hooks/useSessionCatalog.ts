@@ -22,6 +22,22 @@ function sessionListUrl(phase: ListPhase): string {
   return "/api/sessions?sidebar=1";
 }
 
+interface SessionList {
+  sessions: SessionInfo[];
+  sessionListVersion: number;
+  runningSessionIds?: string[];
+  awaitingInputSessionIds?: string[];
+  completionNotificationSuppressedSessionIds?: string[];
+}
+
+async function fetchSessionList(phase: ListPhase): Promise<SessionList> {
+  const res = await fetch(sessionListUrl(phase), { cache: "no-store", signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as SessionList;
+  if (!Array.isArray(data.sessions)) throw new Error("Invalid session list");
+  return data;
+}
+
 /**
  * The running set for a polled id list: `previous` itself while it holds the
  * same ids. A new Set every 2.5 s poll would rebuild every tree row (memoized
@@ -34,6 +50,30 @@ export function sameIdsOr(previous: Set<string>, ids: readonly string[]): Set<st
     if (!previous.has(id)) return next;
   }
   return previous;
+}
+
+interface RunningSnapshot {
+  ids: Set<string>;
+  version: number | null;
+  coveredCompletionIds: Set<string>;
+}
+
+// Compare applied running snapshots, not renders of the list. A tab hidden
+// during a version read can commit the list first and see the corresponding
+// running → idle edges only on return. A later run at that same version is new.
+function runningSnapshot(
+  previous: RunningSnapshot,
+  data: Pick<SessionList, "runningSessionIds" | "sessionListVersion">,
+  listVersion: number | null,
+): RunningSnapshot {
+  const ids = sameIdsOr(previous.ids, data.runningSessionIds ?? []);
+  const version = data.sessionListVersion;
+  if (ids === previous.ids && version === previous.version) return previous;
+  const coveredCompletionIds = new Set<string>();
+  if (version === listVersion && version !== previous.version) {
+    for (const id of previous.ids) if (!ids.has(id)) coveredCompletionIds.add(id);
+  }
+  return { ids, version, coveredCompletionIds };
 }
 
 export interface SessionCatalogOptions {
@@ -59,12 +99,16 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
   // Bounded: a summary request that stalls (a dropped phone connection) must not
   // keep the poll from loading the list forever.
   const initialSummaryStartedAtRef = useRef<number | null>(null);
+  // Until a list actually lands the empty array is not evidence that a
+  // linked session is gone. A failed first read leaves the visible poll to retry.
   const [loading, setLoading] = useState(true);
   // The first paint lists summary rows (their time is the file's mtime); the
   // project order is first saved from the full details.
   const [sessionDetailsLoaded, setSessionDetailsLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
+  const [running, setRunning] = useState<RunningSnapshot>(() => ({
+    ids: new Set(), version: null, coveredCompletionIds: new Set(),
+  }));
   const [awaitingInputSessionIds, setAwaitingInputSessionIds] = useState<Set<string>>(() => new Set());
   // Sessions whose subagents can still report back with a run there: not done yet (#1434).
   const [subagentsActiveSessionIds, setSubagentsActiveSessionIds] = useState<Set<string>>(() => new Set());
@@ -81,29 +125,27 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
   // running state; late /api/sessions responses must not overwrite it.
   const runningPollAuthoritativeRef = useRef(false);
   const pendingDetailsRef = useRef(false);
+  const versionReadRef = useRef<{ version: number; request: Promise<SessionList> } | null>(null);
 
   // `alongside` runs in the same render as the new list, when it lands: the
   // running poll's answer, so the two never show one state each.
-  const loadSessions = useCallback(async (phase: ListPhase = "normal", alongside?: () => void): Promise<boolean> => {
+  const loadSessions = useCallback(async (phase: ListPhase = "normal", alongside?: () => void, version?: number): Promise<boolean> => {
     const loadId = ++sessionLoadIdRef.current;
     const summary = phase === "summary";
     try {
-      // A refresh overtaking hydration has to pick up those changes too.
-      const res = await fetch(sessionListUrl(!summary && pendingDetailsRef.current ? "hydrate" : phase), {
-        cache: "no-store",
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json() as {
-        sessions: SessionInfo[];
-        sessionListVersion: number;
-        runningSessionIds?: string[];
-        awaitingInputSessionIds?: string[];
-        completionNotificationSuppressedSessionIds?: string[];
-      };
+      // Visibility can start a new poll before the previous list arrives.
+      // Share only that version's read, not its stale running-set callback.
+      // A manual refresh or hydration supersedes it, retaining pending details.
+      const pending = versionReadRef.current;
+      const request = pending && pending.version === version
+        ? pending.request
+        : fetchSessionList(!summary && pendingDetailsRef.current ? "hydrate" : phase);
+      versionReadRef.current = version === undefined ? null : { version, request };
+      const data = await request;
       if (loadId !== sessionLoadIdRef.current) return false;
       sessionListVersionRef.current = data.sessionListVersion;
       setAllSessions(data.sessions);
+      setLoading(false);
       alongside?.();
       // A summary row whose file changed since the last scan is the only one
       // without its details; the others were checked against their file's stat.
@@ -117,7 +159,7 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
           data.completionNotificationSuppressedSessionIds ?? [],
         );
         runningObservedAtRef.current = { latest: Date.now(), before: runningObservedAtRef.current.latest };
-        setRunningSessionIds((previous) => sameIdsOr(previous, data.runningSessionIds ?? []));
+        setRunning((previous) => runningSnapshot(previous, data, data.sessionListVersion));
         setAwaitingInputSessionIds((previous) => sameIdsOr(previous, data.awaitingInputSessionIds ?? []));
       }
       onSessionsLoadedRef.current?.(data.sessions);
@@ -131,11 +173,13 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
       }
       return false;
     } finally {
-      if (loadId === sessionLoadIdRef.current) setLoading(false);
+      if (loadId === sessionLoadIdRef.current) versionReadRef.current = null;
     }
   }, []);
 
   const initialRefreshKey = useRef(refreshKey);
+  // Retargeting a pending direct read from A to B needs no second list.
+  const summaryDelay = initialSessionId ? 200 : 0;
   useEffect(() => {
     if (refreshKey !== initialRefreshKey.current) {
       // The server already invalidated its cache for this change.
@@ -158,13 +202,13 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
           if (generation === sessionLoadIdRef.current) void loadSessions("hydrate");
         }, SESSION_DETAILS_HYDRATION_DELAY_MS);
       });
-    }, initialSessionId ? 200 : 0);
+    }, summaryDelay);
     return () => {
       active = false;
       initialSummaryStartedAtRef.current = null;
       clearTimeout(timer);
     };
-  }, [loadSessions, refreshKey, initialSessionId]);
+  }, [loadSessions, refreshKey, summaryDelay]);
 
   useEffect(() => {
     let stopped = false;
@@ -227,7 +271,8 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
         const applyRunning = () => {
           if (applied || stopped || controller !== current) return;
           applied = true;
-          setRunningSessionIds((previous) => sameIdsOr(previous, data.runningSessionIds ?? []));
+          const listVersion = sessionListVersionRef.current;
+          setRunning((previous) => runningSnapshot(previous, data, listVersion));
           setAwaitingInputSessionIds((previous) => sameIdsOr(previous, data.awaitingInputSessionIds ?? []));
           setSubagentsActiveSessionIds((previous) => sameIdsOr(previous, data.subagentsActiveSessionIds ?? []));
         };
@@ -239,7 +284,7 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
         const summaryInFlight = summaryStartedAt !== null && Date.now() - summaryStartedAt < INITIAL_SUMMARY_WAIT_MS;
         if (!summaryInFlight && data.sessionListVersion !== sessionListVersionRef.current) {
           // Reuse the invalidated cache; forcing a scan would change the version again.
-          await loadSessions("normal", applyRunning);
+          await loadSessions("normal", applyRunning, data.sessionListVersion);
         }
         // No list to wait for, or its load failed or was overtaken.
         applyRunning();
@@ -276,8 +321,8 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
 
   return {
     allSessions, setAllSessions, loading, sessionDetailsLoaded, error,
-    runningSessionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
-    loadSessions,
+    runningSessionIds: running.ids, coveredCompletionIds: running.coveredCompletionIds,
+    awaitingInputSessionIds, subagentsActiveSessionIds, loadSessions,
     /** When the running sets were last observed, on this page's clock (see the sidebar's markers). */
     runningObservedAtRef,
     serverClockRef,

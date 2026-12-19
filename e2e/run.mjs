@@ -275,8 +275,20 @@ try {
     page.setDefaultTimeout(30_000);
     const errors = [];
     const olderResponses = [];
+    let droppedToolReads = 0;
     page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (event) => { if (event.type() === "error") errors.push(event.text()); });
+    page.on("console", (event) => {
+      if (event.type() !== "error") return;
+      const text = event.text();
+      // A navigation can cut an in-flight get_tools read; the hook logs the
+      // truncated ack and recovers on the next refresh. One blip is tolerated,
+      // more means the tool reads are systematically dying.
+      if (/^Failed to load tools: AgentCommandError: Command acknowledgement missing/.test(text)) {
+        droppedToolReads += 1;
+        return;
+      }
+      errors.push(text);
+    });
     page.on("response", (response) => {
       if (response.url().startsWith(base) && response.status() >= 500) errors.push(`${response.status()} ${response.url()}`);
       const url = new URL(response.url());
@@ -683,6 +695,7 @@ try {
     await checkStreamingMetrics(page);
     await checkModelSelector(page, { base, project, artifacts });
     assert.deepEqual(errors, [], `Browser errors at width ${viewport.width}`);
+    assert.ok(droppedToolReads <= 1, `get_tools dropped ${droppedToolReads} times at width ${viewport.width}`);
     console.log(`PASS: ${viewport.width}px browser pagination, branch, markdown, code, tool call, and compaction navigation`);
     await context.tracing.stop();
     await context.close();

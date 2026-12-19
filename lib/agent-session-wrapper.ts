@@ -409,6 +409,8 @@ export class AgentSessionWrapper {
   // prompt held up in admission may interrupt a subsequent model call.
   private retryWait: { attempt: number; maxAttempts: number; started: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private stopGeneration = 0;
+  /** Texts a Stop took out of the SDK queue and still owes a fresh prompt: a newer Stop takes the pile over. */
+  private stopDeliveryBacklog: Array<{ text: string; behavior: "steer" | "followUp" }> = [];
   /** Prompts that reached send() and wait on the extensions or their admission, not counted yet. */
   private arrivingPromptCount = 0;
   // Prompts waiting for the running compaction to finish (ParkedPrompt above).
@@ -1697,18 +1699,46 @@ export class AgentSessionWrapper {
           await wait.done;
         }
         // pi's TUI clears every queue before it aborts (Esc, `restoreQueuedMessagesToEditor`)
-        // and puts the texts in the editor: left queued, a steer the stopped run would
-        // take at its next turn boundary was still sent, and the rest went out with the
-        // next prompt. Prompts parked behind a compaction come back too: Stop ends the
-        // compaction, whose end would send them.
+        // and puts the texts in the editor. The web Stop's contract is the opposite: the
+        // queued messages are the user's words, and Stop means "stop the run and get on
+        // with what I asked" — they go out as fresh prompts once the run has unwound.
+        // Prompts parked behind a compaction flush like a compaction end instead of being
+        // recalled. A request the admission chain refuses (the folder is gone, a newer
+        // Stop superseded this one) comes back in the command result, as pi's TUI would
+        // leave it in the editor, so nothing is lost. Recall (`clear_queue`) keeps the
+        // take-me-back-to-the-composer semantics.
         const cleared = this.inner.clearQueue();
-        const recalled = this.recallParkedPrompts();
+        const backlog = this.stopDeliveryBacklog;
+        for (const [behavior, texts] of [["steer", cleared.steering], ["followUp", cleared.followUp]] as const) {
+          for (const text of texts) backlog.push({ text, behavior });
+        }
         try {
           await this.withFinalIdleReset(() => this.inner.abort());
-          const steering = [...cleared.steering, ...recalled.steering];
-          const followUp = [...cleared.followUp, ...recalled.followUp];
-          if (!steering.length && !followUp.length) return null;
-          return { steering, followUp, ...(recalled.images ? { images: recalled.images } : {}) };
+          this.flushParkedPrompts();
+          const generation = this.stopGeneration;
+          const undeliveredSteering: string[] = [];
+          const undeliveredFollowUp: string[] = [];
+          while (backlog.length && this.stopGeneration === generation) {
+            const item = backlog.shift()!;
+            try {
+              await this.send({ type: "prompt", message: item.text });
+            } catch (error) {
+              const busy = error instanceof Error && /already processing/i.test(error.message);
+              // A flush of parked prompts may have started a run between our sends:
+              // a plain prompt refuses then, so queue it behind that run instead.
+              if (!busy) {
+                (item.behavior === "followUp" ? undeliveredFollowUp : undeliveredSteering).push(item.text);
+                continue;
+              }
+              try {
+                await this.send({ type: "prompt", message: item.text, streamingBehavior: "steer" });
+              } catch {
+                (item.behavior === "followUp" ? undeliveredFollowUp : undeliveredSteering).push(item.text);
+              }
+            }
+          }
+          if (!undeliveredSteering.length && !undeliveredFollowUp.length) return null;
+          return { steering: undeliveredSteering, followUp: undeliveredFollowUp };
         } finally {
           this.releaseForcedShutdownOnceStopped();
         }

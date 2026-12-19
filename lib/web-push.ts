@@ -1,3 +1,4 @@
+import { createECDH, ECDH } from "node:crypto";
 import { readFileSync } from "fs";
 import { join } from "path";
 import webpush from "web-push";
@@ -24,13 +25,14 @@ interface WebPushEnvironment {
     vapidKeys: PushStateFile["vapidKeys"],
   ) => Promise<void>;
   loadState: () => PushStateFile | null;
-  saveState: (state: PushStateFile) => void;
+  /** False when the live configuration no longer matches the snapshot. */
+  saveState: (state: PushStateFile) => boolean | void;
   generateVapidKeys: () => PushStateFile["vapidKeys"];
 }
 
 export interface WebPushNotifier {
   getVapidPublicKey: () => string;
-  addSubscription: (subscription: PushSubscriptionRecord) => void;
+  addSubscription: (subscription: PushSubscriptionRecord) => boolean;
   /** `sessionName` titles the notification; without one it reads "Session complete". */
   notifySessionComplete: (sessionId: string, sessionName?: string) => Promise<void>;
 }
@@ -56,15 +58,47 @@ export function vapidSubject(): string {
 // devices (especially iOS) defer delivery to an arbitrary later window.
 export const PUSH_OPTIONS = { TTL: 2419200, urgency: "high" as const };
 
+// Validate browser input and persisted records alike. A bad registration must
+// not poison the next read, and a bad file must not be silently rewritten.
+export function isPushSubscription(value: unknown): value is Pick<PushSubscriptionRecord, "endpoint" | "keys"> {
+  if (!value || typeof value !== "object") return false;
+  const { endpoint, keys } = value as Partial<PushSubscriptionRecord>;
+  if (typeof endpoint !== "string" || !/^https:\/\/\S+$/.test(endpoint) || !URL.canParse(endpoint)) return false;
+  if (typeof keys?.p256dh !== "string" || typeof keys.auth !== "string") return false;
+  // PushSubscription.toJSON() encodes a 16-byte auth secret and an uncompressed P-256 point.
+  if (keys.auth.length !== 22 || Buffer.from(keys.auth, "base64url").toString("base64url") !== keys.auth
+    || keys.p256dh.length !== 87) return false;
+  try {
+    return ECDH.convertKey(keys.p256dh, "prime256v1", "base64url", "base64url") === keys.p256dh;
+  } catch {
+    return false;
+  }
+}
+
+function isSubscriptionRecord(value: unknown): value is PushSubscriptionRecord {
+  return isPushSubscription(value) && "locale" in value && typeof value.locale === "string" && !!value.locale.trim();
+}
+
+function isPushStateFile(state: PushStateFile | null): state is PushStateFile {
+  const keys = state?.vapidKeys;
+  return typeof keys?.publicKey === "string" && !!keys.publicKey.trim()
+    && typeof keys.privateKey === "string" && !!keys.privateKey.trim()
+    && Array.isArray(state?.subscriptions) && state.subscriptions.every(isSubscriptionRecord);
+}
+
 // prod and staging use the same Next build. An empty key keeps the browser
 // from subscribing when push has not been provisioned for this instance.
 function configuredState(): PushStateFile | null {
   if (process.env.PIWEB_ROLE !== "prod") return null;
   try {
-    const state: PushStateFile = JSON.parse(readFileSync(stateFilePath(), "utf8"));
+    const state = JSON.parse(readFileSync(stateFilePath(), "utf8"));
+    if (!isPushStateFile(state)) return null;
     const keys = state.vapidKeys;
-    if (typeof keys?.publicKey !== "string" || !keys.publicKey.trim()
-      || typeof keys.privateKey !== "string" || !keys.privateKey.trim() || !Array.isArray(state.subscriptions)) return null;
+    if (!/^[\w-]{43}$/.test(keys.privateKey)) return null;
+    // Publishing half of a rotated pair would let registration succeed but make delivery impossible.
+    const curve = createECDH("prime256v1");
+    curve.setPrivateKey(Buffer.from(keys.privateKey, "base64url"));
+    if (curve.getPublicKey().toString("base64url") !== keys.publicKey) return null;
     return state;
   } catch {
     return null;
@@ -96,8 +130,10 @@ function getDefaultEnvironment(initial: PushStateFile): WebPushEnvironment {
     loadState: () => initial,
     saveState(state) {
       // A late 410 must not overwrite a concurrent registration or a key rotation.
-      if (JSON.stringify(configuredState()) !== snapshot) return;
-      writePrivateFileAtomicSync(stateFilePath(), JSON.stringify(state));
+      if (JSON.stringify(configuredState()) !== snapshot) return false;
+      const next = JSON.stringify(state);
+      if (next !== snapshot) writePrivateFileAtomicSync(stateFilePath(), next);
+      return true;
     },
     generateVapidKeys: () => webpush.generateVAPIDKeys(),
   };
@@ -121,18 +157,18 @@ export function localeText(locale: string, key: "sessionComplete" | "taskFinishe
 }
 
 export function createWebPushNotifier(environment: WebPushEnvironment): WebPushNotifier {
-  const state: PushStateFile = (() => {
-    const loaded = environment.loadState();
-    if (loaded?.vapidKeys?.publicKey && loaded.vapidKeys.privateKey) {
-      // Older files may contain repeated registrations; the newest endpoint wins.
-      const unique = new Map(loaded.subscriptions.map((s) => [s.endpoint, s]));
-      return { ...loaded, subscriptions: [...unique.values()] };
-    }
-    return { vapidKeys: environment.generateVapidKeys(), subscriptions: [] };
-  })();
-  const saveState = () => {
-    environment.saveState(state);
+  const loaded = environment.loadState();
+  if (loaded !== null && !isPushStateFile(loaded)) {
+    return { getVapidPublicKey: () => "", addSubscription: () => false, notifySessionComplete: async () => {} };
+  }
+  // Older files may contain repeated registrations; the newest endpoint wins.
+  const unique = new Map(loaded?.subscriptions.map((s) => [s.endpoint, s]));
+  const state: PushStateFile = {
+    ...loaded,
+    vapidKeys: loaded?.vapidKeys ?? environment.generateVapidKeys(),
+    subscriptions: [...unique.values()],
   };
+  const saveState = () => environment.saveState(state) !== false;
 
   return {
     getVapidPublicKey() {
@@ -140,11 +176,11 @@ export function createWebPushNotifier(environment: WebPushEnvironment): WebPushN
       return state.vapidKeys.publicKey;
     },
     addSubscription(subscription) {
-      state.subscriptions = [
-        ...state.subscriptions.filter((s) => s.endpoint !== subscription.endpoint),
-        subscription,
-      ];
-      saveState();
+      if (!isSubscriptionRecord(subscription)) return false;
+      const index = state.subscriptions.findIndex((s) => s.endpoint === subscription.endpoint);
+      if (index < 0) state.subscriptions.push(subscription);
+      else state.subscriptions[index] = subscription;
+      return saveState();
     },
     async notifySessionComplete(sessionId, sessionName) {
       if (state.subscriptions.length === 0) return;
@@ -180,9 +216,10 @@ export async function getVapidPublicKey(): Promise<string> {
   return configuredState()?.vapidKeys.publicKey ?? "";
 }
 
-export async function addSubscription(subscription: PushSubscriptionRecord): Promise<void> {
+export async function addSubscription(subscription: PushSubscriptionRecord, publicKey: string): Promise<boolean> {
   const state = configuredState();
-  if (state) createWebPushNotifier(getDefaultEnvironment(state)).addSubscription(subscription);
+  if (!state || state.vapidKeys.publicKey !== publicKey) return false;
+  return createWebPushNotifier(getDefaultEnvironment(state)).addSubscription(subscription);
 }
 
 export async function notifySessionComplete(sessionId: string, sessionName?: string): Promise<void> {

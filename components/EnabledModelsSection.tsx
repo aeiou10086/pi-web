@@ -46,6 +46,10 @@ export interface EnabledModelsController {
   loading: boolean;
   /** Control currently waiting on the server, or null when idle. */
   pending: string | null;
+  /** A committed models.json still needs the original scope operation. */
+  repairPending: boolean;
+  /** The original save's cwd must still decide which settings file applies. */
+  repairContextChanged: boolean;
   failure: Failure | null;
   setModels: (key: string, refs: string[], enabled: boolean) => void;
   setProvider: (providerId: string, enabled: boolean) => void;
@@ -58,6 +62,7 @@ export interface EnabledModelsController {
     renames: { from: string; to: string }[],
     modelRenames: { from: string; to: string }[],
     deletedModels: DeletedModel[],
+    retryOnly?: boolean,
   ) => Promise<void>;
 }
 
@@ -79,12 +84,16 @@ const FAILURE_KEYS: Record<string, MessageKey> = {
   "project-scope": "models.enabledProjectScope",
 };
 
-export function useEnabledModels(cwd?: string | null): EnabledModelsController {
+export function useEnabledModels(cwd?: string | null, saveLock?: { readonly current: boolean }): EnabledModelsController {
   const [view, setView] = useState<EnabledModelsView | null>(null);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<string | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
   const queue = useRef(Promise.resolve());
+  // Only identifiers, never provider configuration or credentials. Keep the
+  // original intent even when the refreshed catalog now has a fuzzy match.
+  const retry = useRef<{ cwd?: string | null; body: Extract<MutationBody, { op: "resync" }> } | null>(null);
+  const [repairContext, setRepairContext] = useState<{ cwd?: string | null } | null>(null);
 
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -111,8 +120,9 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
   }, [cwd, reloadKey]);
 
   const mutate = useCallback((key: string, body: MutationBody) => {
-    // A save can land while a switch is still in flight; queue it rather than
-    // dropping it, or the panel keeps describing the previous models.json.
+    // Check before enqueueing, including callbacks from the previous render.
+    // No switch may get between the two PUTs or change a failed repair's input.
+    if (body.op !== "resync" && (saveLock?.current || retry.current)) return Promise.resolve();
     const request = queue.current.then(async () => {
       setPending(key);
       setFailure(null);
@@ -129,6 +139,10 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
           throw new Error(data.error ?? `HTTP ${res.status}`);
         }
         setView(data);
+        if (body.op === "resync") {
+          retry.current = null;
+          setRepairContext(null);
+        }
         // Settings may have closed (and triggered a list read) before the
         // write finished. Refresh open composers after the server commits.
         window.dispatchEvent(new Event(MODEL_SCOPE_CHANGED));
@@ -141,7 +155,7 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
     });
     queue.current = request.catch(() => {});
     return request;
-  }, [cwd]);
+  }, [cwd, saveLock]);
 
   const setModels = useCallback((key: string, refs: string[], enabled: boolean) => {
     mutate(key, { op: "models", refs, enabled });
@@ -161,23 +175,42 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
     renames: { from: string; to: string }[],
     modelRenames: { from: string; to: string }[],
     deletedModels: DeletedModel[],
+    retryOnly = false,
   ) => {
-    if (view?.scope === "project") {
+    const previous = retry.current;
+    if (previous && previous.cwd !== cwd) {
+      // Never replay a global edit using another project's trust/scope.
+      return Promise.reject(new Error(`enabledModels: ${previous.cwd ?? "global"} → ${cwd ?? "global"}`));
+    }
+    if (!previous && view?.scope === "project") {
       // models.json was saved, but there is no writable scope to resync.
       refresh();
       window.dispatchEvent(new Event(MODEL_SCOPE_CHANGED));
       return Promise.resolve();
     }
-    const fullyEnabled = (view?.providers ?? [])
+    const fullyEnabled = previous?.body.fullyEnabled ?? (view?.providers ?? [])
       .filter((provider) => provider.models.length > 0 && provider.enabledCount === provider.models.length)
       .map((provider) => provider.id);
-    return mutate("resync", { op: "resync", renames, modelRenames, deletedModels, fullyEnabled });
-  }, [mutate, refresh, view]);
+    // Further draft changes are relative to the original scope identities.
+    // Without changes replay the exact request, not newly inferred renames.
+    const body = retryOnly && previous ? previous.body
+      : { op: "resync" as const, renames, modelRenames, deletedModels, fullyEnabled };
+    return mutate("resync", body).catch((error) => {
+      // models.json did change even if settings.json could not be updated.
+      retry.current = { cwd, body };
+      setRepairContext({ cwd });
+      refresh();
+      window.dispatchEvent(new Event(MODEL_SCOPE_CHANGED));
+      throw error;
+    });
+  }, [cwd, mutate, refresh, view]);
 
   return {
     view,
     loading,
     pending,
+    repairPending: repairContext !== null,
+    repairContextChanged: repairContext !== null && repairContext.cwd !== cwd,
     failure,
     setModels,
     setProvider,
@@ -191,7 +224,7 @@ export function useEnabledModels(cwd?: string | null): EnabledModelsController {
 /** Panel-wide note shown while `enabledModels` narrows the selector. */
 export function EnabledModelsBanner({ controller }: { controller: EnabledModelsController }) {
   const { t } = useI18n();
-  const { view, pending } = controller;
+  const { view, pending, repairPending } = controller;
   if (!view) return null;
   const scoped = !view.allEnabled;
   const stale = view.stalePatterns.length;
@@ -218,7 +251,7 @@ export function EnabledModelsBanner({ controller }: { controller: EnabledModelsC
         <ConfigButton
           size="small"
           onClick={controller.pruneStale}
-          disabled={pending !== null}
+          disabled={pending !== null || repairPending}
           title={t("models.enabledPruneHint")}
         >
           {t("models.enabledPrune")}
@@ -228,7 +261,7 @@ export function EnabledModelsBanner({ controller }: { controller: EnabledModelsC
         <ConfigButton
           size="small"
           onClick={controller.clearScope}
-          disabled={pending !== null}
+          disabled={pending !== null || repairPending}
           title={t("models.enabledClearHint")}
         >
           {t("models.enabledClear")}
@@ -284,7 +317,7 @@ export function EnabledModelsProviderSwitch({
       <ConfigSwitch
         checked={toggle.checked}
         loading={pending === `provider:${provider.id}`}
-        disabled={pending !== null || toggle.blocked}
+        disabled={pending !== null || controller.repairPending || toggle.blocked}
         label={t("models.enabledProviderToggle", { provider: provider.name })}
         describedBy={describedBy}
         onChange={(checked) => controller.setProvider(provider.id, checked)}
@@ -397,7 +430,7 @@ export function EnabledModelsSection({
   const shown = filterEnabledModels(provider.models, query);
   const bulk = enabledModelsBulkActions(view, shown);
   const filtered = shown.length !== provider.models.length;
-  const busy = pending !== null;
+  const busy = pending !== null || controller.repairPending;
   const bulkKey = `provider:${provider.id}`;
   // Why switches cannot move is visible text they point at: a tooltip never shows on a touch screen.
   const editable = view?.editable === true;

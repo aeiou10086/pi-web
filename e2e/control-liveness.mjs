@@ -1,4 +1,4 @@
-// Offline HTTP/1.1 regression: PIWEB_BROWSER_CHANNEL=msedge node e2e/control-liveness.mjs
+// Offline HTTP/1.1 regression: node e2e/control-liveness.mjs
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
@@ -180,7 +180,7 @@ server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 let browser;
 try {
-  browser = await chromium.launch({ channel: process.env.PIWEB_BROWSER_CHANNEL || 'msedge' });
+  browser = await chromium.launch({ headless: true });
   for (const withLocks of [true, false]) {
     const context = await browser.newContext();
     try {

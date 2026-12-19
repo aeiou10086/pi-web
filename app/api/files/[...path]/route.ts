@@ -216,6 +216,12 @@ function parseUploadPaths(value: unknown): string[] | null {
   return value;
 }
 
+function fileSessionId(request: NextRequest): string | undefined {
+  const ids = request.nextUrl.searchParams.getAll("sessionId");
+  if (ids.length > 1 || (ids.length && !ids[0].trim())) throw new RemoteIoError(400, "Invalid session id");
+  return ids[0];
+}
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ path: string[] }> }
@@ -226,9 +232,13 @@ export async function POST(
 
   try {
     const { path: segments } = await params;
-    if (request.nextUrl.searchParams.has("remote") || isRemoteStoragePath(filePathFromApiSegments(segments))) {
+    const filePath = filePathFromApiSegments(segments);
+    const sessionId = fileSessionId(request);
+    if (request.nextUrl.searchParams.has("remote") || isRemoteStoragePath(filePath)) {
       return NextResponse.json({ error: "Remote files are read-only" }, { status: 403 });
     }
+    // The path is local. A supplied SSH session must still refuse the write.
+    if (sessionId) await resolveRemoteFile(filePath, sessionId);
     const type = request.nextUrl.searchParams.get("type") ?? "upload";
     if (type === "allow-link") return await allowLinkedDirectory(request, segments);
     if (MANAGE_TYPES.has(type)) return await manageEntry(request, segments, type);
@@ -365,6 +375,7 @@ export async function POST(
       { status: errors.length > 0 ? 207 : 200 },
     );
   } catch (error) {
+    if (error instanceof RemoteIoError) return NextResponse.json({ error: error.message }, { status: error.status });
     return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
@@ -574,7 +585,7 @@ export async function GET(
     if (!type) {
       return NextResponse.json({ error: "Invalid file request type" }, { status: 400 });
     }
-    const sessionId = request.nextUrl.searchParams.get("sessionId");
+    const sessionId = fileSessionId(request) ?? null;
     const remote = await resolveRemoteFile(filePath, sessionId);
     if (remote) return await remoteGet(request, filePath, type, remote);
     // A client hint can only narrow access. URL normalization may already

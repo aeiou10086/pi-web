@@ -156,17 +156,19 @@ export interface ProjectSessionsDeleteOutcome {
 /**
  * Deletes one session family: the server deletes its subagent sessions with it.
  * Drafts are kept in this browser's storage: they go with their sessions, only
- * once the server deleted them. `onDeleted` hears of the root either way.
+ * once the server deleted them. `onDeleted` hears of the root either way;
+ * only its second argument confirms which file references have expired.
  */
 export async function deleteSessionFamily(
   family: SessionFamily,
   fetchImpl: typeof fetch,
-  onDeleted?: (sessionId: string) => void,
+  onDeleted?: (sessionId: string, deletedIds: string[]) => void,
 ): Promise<void> {
   const session = family.root;
   const res = await fetchImpl(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
-  if (res.ok) [session, ...family.subagents].forEach((member) => clearDraft(member.id));
-  onDeleted?.(session.id);
+  const deletedIds = res.ok ? [session, ...family.subagents].map((member) => member.id) : [];
+  for (const id of deletedIds) clearDraft(id);
+  onDeleted?.(session.id, deletedIds);
 }
 
 /**

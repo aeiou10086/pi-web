@@ -8,7 +8,7 @@ import { useI18n } from "@/hooks/useI18n";
 import { setTerminalTheme, useTerminalTheme } from "@/hooks/useTerminalTheme";
 import { subscribeFontPreferences } from "@/hooks/useFontPreferences";
 import { readFontWeight } from "@/lib/font-preferences";
-import { createTerminalWriter, terminalRequest, verifyTerminalAttachment } from "@/lib/terminal-client";
+import { createTerminalWriter, requestTerminalAttachment, terminalRequest } from "@/lib/terminal-client";
 import { isRemoteIoPath } from "@/lib/remote-io-path";
 import { reserveStream } from "@/lib/stream-budget";
 import { pageId, trackEventSource } from "@/lib/page-debug";
@@ -36,7 +36,7 @@ function shouldAutofocusTerminal() {
 
 export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onCloseError }: Props) {
   const { t } = useI18n();
-  const { id, cwd, restored } = tab;
+  const { id, cwd, restored, sessionId } = tab;
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const startRef = useRef<Promise<void>>(Promise.resolve());
@@ -279,15 +279,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       // Restoration is a lookup only. Verify the PTY before even an online
       // event can attach this tab to a previous (possibly local) shell.
       const restoring = restored || reconnectKey > 0;
-      const remote = isRemoteIoPath(cwd);
-      const result = restoring
-        ? await terminalRequest(`/api/terminal/${encodeURIComponent(id)}`)
-        : await terminalRequest("/api/terminal", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, cwd, cols: terminal.cols, rows: terminal.rows, ...(remote ? { remote: true } : {}) }),
-        });
-      verifyTerminalAttachment(result, id, remote, restoring ? cwd : undefined);
+      await requestTerminalAttachment({ id, cwd, sessionId }, terminal.cols, terminal.rows, isRemoteIoPath(cwd), restoring);
       if (disposed) return;
       started = true;
       // A restored, initially inactive tab has verified the existing PTY
@@ -336,7 +328,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       terminalRef.current = null;
       refitRef.current = () => {};
     };
-  }, [id, cwd, restored, reconnectKey, consumeModifiers]);
+  }, [id, cwd, restored, sessionId, reconnectKey, consumeModifiers]);
 
   useEffect(() => {
     if (terminalRef.current) terminalRef.current.options.theme = TERMINAL_XTERM_THEMES[theme];

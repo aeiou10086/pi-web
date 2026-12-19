@@ -81,6 +81,30 @@ kill() {
 '''
 
 
+class SyncData(unittest.TestCase):
+    def test_keeps_both_slots_of_feishu_receipts_with_their_own_registry(self):
+        with tempfile.TemporaryDirectory() as root:
+            prod, staging = (Path(root) / role for role in ('prod', 'staging'))
+            prod.mkdir()
+            staging.mkdir()
+            for name in ('feishu-state.json', 'feishu-receipts-abc-01-0.json'):
+                (prod / name).write_text('prod')
+                (staging / name).write_text('staging')
+            (prod / 'feishu-receipts-def-02-0.json').write_text('prod')
+            (staging / 'feishu-receipts-abc-01-1.json').write_text('staging')
+            (prod / 'fixture.txt').write_text(str(prod))
+            result = run_ctl('''
+load_role() { AGENT_DIR="$PIWEB_HOME/$1"; }
+require_idle() { :; }
+do_sync_data
+''', root)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual((staging / 'fixture.txt').read_text(), str(staging))
+            self.assertFalse((staging / 'feishu-receipts-def-02-0.json').exists())
+            for name in ('feishu-state.json', 'feishu-receipts-abc-01-0.json', 'feishu-receipts-abc-01-1.json'):
+                self.assertEqual((staging / name).read_text(), 'staging')
+
+
 class Retire(unittest.TestCase):
     def test_long_connection(self):
         # 独立 Node 子进程，只在回环随机端口监听。TERM 后关闭监听，保留已接入的连接。

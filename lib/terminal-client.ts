@@ -9,6 +9,20 @@ export function verifyTerminalAttachment(result: TerminalResponse, id: string, r
   }
 }
 
+export async function requestTerminalAttachment(
+  { id, cwd, sessionId }: { id: string; cwd: string; sessionId?: string },
+  cols: number, rows: number, remote: boolean, restoring: boolean,
+): Promise<void> {
+  const result = restoring
+    ? await terminalRequest(`/api/terminal/${encodeURIComponent(id)}`)
+    : await terminalRequest("/api/terminal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, cwd, cols, rows, sessionId, ...(remote ? { remote: true } : {}) }),
+    });
+  verifyTerminalAttachment(result, id, remote, restoring ? cwd : undefined);
+}
+
 export async function terminalRequest(path: string, options?: RequestInit): Promise<TerminalResponse> {
   const response = await fetch(path, { ...options, signal: AbortSignal.timeout(15_000) });
   const data = await response.json().catch(() => {

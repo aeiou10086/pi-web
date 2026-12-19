@@ -168,6 +168,7 @@ type AgentSessionWrapperOptions = {
   rememberWebCards?: boolean;
   exactSystemPrompt?: () => string;
   chatOnly?: boolean;
+  taskCompletion?: ReturnType<typeof import("./task-completion").bindTaskCompletion>;
   onAgentRunComplete?: AgentRunCompleteListener;
   suppressCompletionNotifications?: boolean;
   /** A subagent's wrapper: a run ended and nothing is left to do. */
@@ -427,6 +428,7 @@ export class AgentSessionWrapper {
   private blockingUiWaiters = new Set<() => void>();
   private readonly exactSystemPrompt?: () => string;
   private readonly chatOnly: boolean;
+  private readonly taskCompletion?: AgentSessionWrapperOptions["taskCompletion"];
   private readonly onAgentRunComplete?: AgentRunCompleteListener;
   private readonly onDirectTurnSettled?: (aborted: boolean) => void;
   private readonly suppressCompletionNotifications: boolean;
@@ -509,6 +511,7 @@ export class AgentSessionWrapper {
       webPlugins: options.webPlugins,
       rememberWebCards: options.rememberWebCards === true,
     });
+    this.taskCompletion = options.taskCompletion;
     this.onAgentRunComplete = options.onAgentRunComplete;
     this.onDirectTurnSettled = options.onDirectTurnSettled;
     this.suppressCompletionNotifications = options.suppressCompletionNotifications ?? false;
@@ -992,6 +995,7 @@ export class AgentSessionWrapper {
     // A subagent of this session is still at work: each report starts a run here, and the run
     // after the last one is the end of the task (#1434).
     if (hasUnsettledSubagentRun(this.sessionId)) return;
+    try { this.taskCompletion?.idle(this.sessionId); } catch { /* other channels remain independent */ }
     try {
       this.onAgentRunComplete?.(this.sessionId, this.inner.sessionManager.getSessionName());
     } catch (error) {
@@ -1613,7 +1617,12 @@ export class AgentSessionWrapper {
       throw refusal(`Cannot ${type} while another session command is running`, 409);
     }
 
-    if (type === "abort") this.stopGeneration++;
+    if (type === "abort") {
+      this.stopGeneration++;
+      // Between parent runs there is no aborted SDK settlement. Revoke any
+      // announcement waiting on children synchronously with explicit Stop.
+      try { this.taskCompletion?.stop(); } catch { /* never delay or prevent Stop */ }
+    }
     const tracksMutation = !allowedDuringReplacement;
     if (tracksMutation) this.activeMutatingCommands += 1;
     // A prompt counts from its arrival: a `!` sent right after it must not start

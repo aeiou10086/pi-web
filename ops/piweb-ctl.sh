@@ -403,9 +403,10 @@ do_sync_data() {
   require_idle
   mkdir -p "$S_DIR"
   info "sync-data  $P_DIR  →  $S_DIR"
-  info "  保留 staging 自己的: feishu-app.json feishu-state.json web-push.json；跳过 *.bak*"
+  info "  保留 staging 自己的: feishu-app.json feishu-state.json feishu-receipts-*.json web-push.json；跳过 *.bak*"
+  # Receipt pages and their state-file checksums are a single per-bot registry.
   rsync -a --delete \
-    --exclude 'feishu-app.json' --exclude 'feishu-state.json' --exclude 'web-push.json' \
+    --exclude 'feishu-app.json' --exclude 'feishu-state.json' --exclude 'feishu-receipts-*.json' --exclude 'web-push.json' \
     --exclude 'pi-web-session-index.json' \
     --exclude '*.bak' --exclude '*.bak.*' --exclude '*.bak-*' --exclude 'sessions.bak*' \
     "$P_DIR/" "$S_DIR/"

@@ -8,6 +8,7 @@ import type { ModelCatalogPreset, ModelCatalogRecommendation } from "@/lib/model
 import type { DiscoveredModel } from "@/lib/model-discovery";
 import { ContextWindowError, normalizeContextWindowOverrides, withContextWindowOverride } from "@/lib/model-context";
 import { sameModelsConfigDraft } from "@/lib/settings-draft";
+import { trimModelIds } from "@/lib/model-ids";
 import { checkProviderEntries, ProviderEntryError, type ProviderEntryProblem } from "@/lib/model-provider-check";
 import { checkImageMaxBytes, DEFAULT_IMAGE_MAX_BYTES, formatImageBytes, ImageMaxBytesError, imageMaxBytes, parseImageMaxBytes, withImageMaxBytes } from "@/lib/model-image-limits";
 import { checkSamplingParams, parseSamplingParamsText, samplingParamsApply, SamplingParamsError, samplingParamsText, syncSamplingParamsText, validSamplingParams, type SamplingParamsField } from "@/lib/model-sampling-params";
@@ -31,6 +32,7 @@ import {
   providerMatchesSearch,
   savedModelIds,
   savedProviderNames,
+  scopeIdentities,
   serializeHeaderRows,
   setCompatBool,
   setCompatFlag,
@@ -50,6 +52,7 @@ import {
   type ModelCostDraft,
   type ModelCostKey,
   type ModelOrderChange,
+  type ModelsConfigDraft,
 } from "./models-config-helpers";
 import { EyeIcon, EyeOffIcon } from "./PasswordIcons";
 import {
@@ -1009,7 +1012,8 @@ function ModelDetail({
     catalogRequestIdRef.current += 1;
     setCatalogState({ phase: "idle" });
     catalogUndoRef.current = null;
-  }, [providerName, effectiveBaseUrl, model.id]);
+    return () => { catalogRequestIdRef.current += 1; };
+  }, [providerName, effectiveBaseUrl, model.id, saving]);
 
   const handleTest = useCallback(async () => {
     if (!model.id.trim() || testState.phase === "testing") return;
@@ -1223,7 +1227,7 @@ function ModelDetail({
           <ConfigButton size="small" onClick={onDuplicate} disabled={saving || !model.id.trim()}>
             {t("models.duplicateModel")}
           </ConfigButton>
-          <ConfigButton variant="danger" size="small" onClick={onDelete}>{t("i18n.remove")}</ConfigButton>
+          <ConfigButton variant="danger" size="small" onClick={onDelete} disabled={saving}>{t("i18n.remove")}</ConfigButton>
         </ConfigDetailActions>
       </ConfigDetailHeader>
 
@@ -2104,14 +2108,15 @@ function AddProviderPicker({
 
 export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyChange }: {
   onClose: () => void; embedded?: boolean; cwd?: string | null;
-  /** Reports whether closing Settings would discard a models.json draft. */
+  /** Closing Settings would discard draft edits or an outstanding scope repair. */
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useI18n();
   const { openDetail, closeDetail } = useConfigDetailNavigation();
-  // `enabledModels` lives in pi's settings, not models.json, so these switches
-  // apply immediately instead of waiting for this panel's Save button.
-  const enabledModels = useEnabledModels(cwd);
+  // Scope switches normally save immediately. Lock both editors together,
+  // including old callbacks invoked before React disables the controls.
+  const saveLock = useRef(false);
+  const enabledModels = useEnabledModels(cwd, saveLock);
   const [config, setConfig] = useState<ModelsJson>({ providers: {} });
   /** models.json as last loaded or saved; the draft is dirty once it differs. */
   const [savedConfig, setSavedConfig] = useState<ModelsJson | null>(null);
@@ -2121,7 +2126,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   // Set when models.json could not be read. Saving stays disabled: the draft
   // would not contain the file's providers, and a save replaces the whole file.
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [savedOk, setSavedOk] = useState(false);
+  const [saveSucceeded, setSavedOk] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(readRememberedSelection);
   const [oauthProviders, setOauthProviders] = useState<OAuthProvider[]>([]);
   const [apiKeyProviders, setApiKeyProviders] = useState<ApiKeyProvider[]>([]);
@@ -2132,7 +2137,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   /** Set once the provider lists have answered; until then an overrides-only entry may be a managed provider's. */
   const [authListed, setAuthListed] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  /** Provider ids as models.json has them on disk, and where renames moved them. */
+  // A failed second PUT leaves the scope on the previous identities. Keep
+  // its snapshot and slot tracking until a subsequent Save repairs it.
+  const scopeConfigRef = useRef<ModelsConfigDraft | null>(null);
   const savedProvidersRef = useRef<Set<string>>(new Set());
   const renamesRef = useRef<Map<string, string>>(new Map());
   /**
@@ -2175,12 +2182,16 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     .finally(() => setAuthListed(true)), []);
 
   useEffect(() => {
+    let active = true;
     fetch("/api/models-config")
       .then((r) => readJsonOrThrow<ModelsJson>(r))
       .then((d) => {
+        // A prior mount's late response must not reset live identity slots.
+        if (!active) return;
         const normalized = d.providers ? d : { ...d, providers: {} };
         setConfig(normalized);
         setSavedConfig(normalized);
+        scopeConfigRef.current = scopeIdentities(normalized);
         savedProvidersRef.current = new Set(Object.keys(normalized.providers ?? {}));
         savedModelIdsRef.current = savedModelIds(normalized);
         setSavedNames(savedProviderNames(normalized));
@@ -2191,9 +2202,10 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
             ? { type: "provider", name: keys[0] }
             : null);
       })
-      .catch((e: unknown) => setLoadError(errorMessage(e)))
-      .finally(() => setLoading(false));
+      .catch((e: unknown) => { if (active) setLoadError(errorMessage(e)); })
+      .finally(() => { if (active) setLoading(false); });
     refreshAuthProviders();
+    return () => { active = false; };
   }, [refreshAuthProviders]);
 
   useEffect(() => {
@@ -2209,10 +2221,13 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     return !sameModelsConfigDraft(config, savedConfig);
   }, [config, loadError, loading, pendingProviderName, providerNameDraft, savedConfig]);
 
+  // The file can be clean while closing would lose the only repair snapshot.
+  const unfinished = dirty || saving || enabledModels.repairPending;
+  const savedOk = saveSucceeded && !unfinished;
   useEffect(() => {
-    onDirtyChange?.(dirty);
+    onDirtyChange?.(unfinished);
     return () => onDirtyChange?.(false);
-  }, [dirty, onDirtyChange]);
+  }, [unfinished, onDirtyChange]);
 
   // A provider switch, or any other row opening its detail, leaves selection mode.
   useEffect(() => {
@@ -2254,6 +2269,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     overrides: config.providers?.[providerId]?.modelOverrides,
     disabled: loading || saving || loadError !== null,
     onChange: (modelId, value) => {
+      if (saveLock.current) return;
       try {
         setConfig(withContextWindowOverride(config, providerId, modelId, value));
         setSavedOk(false);
@@ -2265,6 +2281,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   });
 
   const addCustomProvider = useCallback(() => {
+    if (saveLock.current) return;
     let finalName = "new-provider";
     let n = 1;
     while (config.providers?.[finalName]) finalName = `new-provider-${n++}`;
@@ -2273,6 +2290,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   }, [config.providers]);
 
   const updateProvider = useCallback((name: string, p: ProviderEntry) => {
+    if (saveLock.current) return;
     setConfig((prev) => ({ ...prev, providers: { ...(prev.providers ?? {}), [name]: p } }));
   }, []);
 
@@ -2298,11 +2316,13 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   }, []);
 
   const renameProvider = useCallback((oldName: string, newName: string) => {
+    if (saveLock.current) return;
     if (applyProviderRename(config, oldName, newName)) setSaveError(null);
     else setSaveError(t("models.providerIdTaken", { name: newName }));
   }, [applyProviderRename, config, t]);
 
   const deleteProvider = useCallback((name: string) => {
+    if (saveLock.current) return;
     const next = deleteProviderEntry(config, {
       savedProviders: savedProvidersRef.current,
       renames: renamesRef.current,
@@ -2318,7 +2338,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
 
   const addModel = useCallback((providerName: string, sourceModel?: ModelEntry) => {
     const provider = config.providers?.[providerName];
-    if (!provider || saving || loadError) return;
+    if (!provider || saveLock.current || loadError) return;
     const index = provider.models?.length ?? 0;
     const model = sourceModel ? duplicateModelDraft(sourceModel) : { id: "" };
     const models = [...(provider.models ?? []), model];
@@ -2327,30 +2347,26 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     setSavedOk(false);
     setSaveError(null);
     setSelection({ type: "model", providerName, index });
-  }, [config, loadError, saving]);
+  }, [config, loadError]);
 
   const addDiscoveredModels = useCallback((providerName: string, discovered: DiscoveredModel[]) => {
-    setConfig((prev) => {
-      const known = new Set((prev.providers?.[providerName]?.models ?? []).map((model) => model.id));
-      trackAddedModels(
-        savedModelIdsRef.current,
-        providerName,
-        discovered.filter((model) => !known.has(model.id)).length,
-      );
-      const provider = prev.providers?.[providerName] ?? {};
-      const models = [...(provider.models ?? [])];
-      const existingIds = new Set(models.map((model) => model.id));
-      for (const discoveredModel of discovered) {
-        if (existingIds.has(discoveredModel.id)) continue;
-        existingIds.add(discoveredModel.id);
-        // Keeps the capabilities the upstream published (#856).
-        models.push({ ...discoveredModel });
-      }
-      return { ...prev, providers: { ...(prev.providers ?? {}), [providerName]: { ...provider, models } } };
-    });
-  }, []);
+    const provider = config.providers?.[providerName];
+    if (!provider || saveLock.current || loadError) return;
+    const models = [...(provider.models ?? [])];
+    const existingIds = new Set(models.map((model) => model.id));
+    for (const discoveredModel of discovered) {
+      if (existingIds.has(discoveredModel.id)) continue;
+      existingIds.add(discoveredModel.id);
+      // Keeps the capabilities the upstream published (#856).
+      models.push({ ...discoveredModel });
+    }
+    // Keep mutations out of state updaters: React can replay them.
+    trackAddedModels(savedModelIdsRef.current, providerName, models.length - (provider.models?.length ?? 0));
+    updateProvider(providerName, { ...provider, models });
+  }, [config.providers, loadError, updateProvider]);
 
   const updateModel = useCallback((providerName: string, index: number, m: ModelEntry) => {
+    if (saveLock.current) return;
     setConfig((prev) => {
       const provider = prev.providers?.[providerName] ?? {};
       const models = [...(provider.models ?? [])];
@@ -2373,9 +2389,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   }, []);
 
   const moveModel = useCallback((providerName: string, from: number, to: number) => {
-    if (saving || loadError) return;
+    if (saveLock.current || loadError) return;
     applyModelOrder(moveModelEntry(config, savedModelIdsRef.current, providerName, from, to));
-  }, [applyModelOrder, config, loadError, saving]);
+  }, [applyModelOrder, config, loadError]);
 
   /**
    * Native drag and drop of a model row within its provider, as the right
@@ -2428,11 +2444,12 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   };
 
   const sortModels = useCallback((providerName: string) => {
-    if (saving || loadError) return;
+    if (saveLock.current || loadError) return;
     applyModelOrder(sortModelEntries(config, savedModelIdsRef.current, providerName));
-  }, [applyModelOrder, config, loadError, saving]);
+  }, [applyModelOrder, config, loadError]);
 
   const removeModel = useCallback((providerName: string, index: number) => {
+    if (saveLock.current) return;
     savedModelIdsRef.current.get(providerName)?.splice(index, 1);
     setConfig((prev) => {
       const provider = prev.providers?.[providerName] ?? {};
@@ -2483,7 +2500,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
   };
 
   const deleteSelectedModels = useCallback((providerName: string) => {
-    if (saving || loadError || !modelSelection || modelSelection.providerName !== providerName) return;
+    if (saveLock.current || loadError || !modelSelection || modelSelection.providerName !== providerName) return;
     const next = removeModelEntries(config, savedModelIdsRef.current, providerName, [...modelSelection.indices]);
     if (!next) return;
     setConfig(next);
@@ -2493,7 +2510,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     setSaveError(null);
     // The Delete button may have just disabled itself; keep focus inside the panel for Escape.
     selectAllModelsRef.current?.focus({ preventScroll: true });
-  }, [config, loadError, modelSelection, saving]);
+  }, [config, loadError, modelSelection]);
 
   const modelIdIssue = findModelIdIssue(config);
   const modelIdError = modelIdIssue?.type === "duplicate"
@@ -2501,9 +2518,11 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
     : modelIdIssue?.type === "missing"
       ? t("models.missingModelId", { provider: modelIdIssue.providerName })
       : null;
+  const retryOnly = enabledModels.repairPending && !dirty;
+  const saveBlocked = loading || saving || savedOk || enabledModels.pending !== null || enabledModels.repairContextChanged
+    || loadError !== null || modelIdError !== null;
   const handleSave = useCallback(async () => {
-    if (loadError || modelIdError) return;
-    setSaving(true);
+    if (saveLock.current || saveBlocked) return;
     setSaveError(null);
     setSavedOk(false);
     // A provider name typed but not applied with Rename is still a visible
@@ -2514,37 +2533,48 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
       const renamed = applyProviderRename(config, providerNameDraft.provider, pendingName);
       if (!renamed) {
         setSaveError(t("models.providerIdTaken", { name: pendingName }));
-        setSaving(false);
         return;
       }
       draft = renamed;
     }
+    saveLock.current = true;
+    setSaving(true);
     try {
       draft = normalizeContextWindowOverrides(draft);
+      const trimmed = trimModelIds(draft);
       checkProviderEntries(draft);
       checkImageMaxBytes(draft);
       const renames = [...renamesRef.current].map(([from, to]) => ({ from, to }));
       const modelRenames = collectModelRenames(draft, savedModelIdsRef.current, renamesRef.current);
-      const deletedModels = savedConfig ? collectDeletedModels(savedConfig, draft, savedModelIdsRef.current, renamesRef.current) : [];
-      checkSamplingParams(draft);
-      const res = await fetch("/api/models-config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(draft),
-      });
-      await readJsonOrThrow(res);
-      // Do not announce Saved while a reload could still see the old scope.
-      await enabledModels.resync(renames, modelRenames, deletedModels);
-      setSavedOk(true);
-      setSavedConfig(draft);
-      setTimeout(() => setSavedOk(false), 2000);
+      const deletedModels = scopeConfigRef.current
+        ? collectDeletedModels(scopeConfigRef.current, draft, savedModelIdsRef.current, renamesRef.current) : [];
+      if (!retryOnly) {
+        checkSamplingParams(draft);
+        const res = await fetch("/api/models-config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(draft),
+        });
+        await readJsonOrThrow(res);
+        // Commit the file baseline independently. A repair-only retry must
+        // not replace a file that may since have changed outside this panel.
+        setSavedConfig(draft);
+        if (trimmed) setConfig(draft);
+        const nextSavedNames = savedProviderNames(draft);
+        void refreshAuthProviders().then((refreshed) => { if (refreshed) setSavedNames(nextSavedNames); });
+      }
+      try {
+        await enabledModels.resync(renames, modelRenames, deletedModels, retryOnly);
+      } catch (error) {
+        setSaveError(`models.json: ${t("i18n.saved")} · enabledModels: ${t("i18n.failed")} (${errorMessage(error)})`);
+        return;
+      }
+      scopeConfigRef.current = scopeIdentities(draft);
       savedProvidersRef.current = new Set(Object.keys(draft.providers ?? {}));
       savedModelIdsRef.current = savedModelIds(draft);
       renamesRef.current.clear();
-      // Runtime names follow the saved ids and `name`s. Until they arrive, the old runtime
-      // name still equals the old saved `name`, so both move together.
-      const nextSavedNames = savedProviderNames(draft);
-      void refreshAuthProviders().then((refreshed) => { if (refreshed) setSavedNames(nextSavedNames); });
+      setSavedOk(true);
+      setTimeout(() => setSavedOk(false), 2000);
     } catch (e) {
       if (e instanceof ProviderEntryError) {
         setSaveError(t(PROVIDER_ENTRY_MESSAGES[e.problem], { provider: e.provider }));
@@ -2555,9 +2585,16 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
         setSaveError(t(e.field === "samplingParams" ? "models.samplingParamsInvalid" : "models.samplingByLevelInvalid", { model: e.model }));
       } else setSaveError(e instanceof ImageMaxBytesError ? t("models.imageMaxBytesInvalid", { model: e.model }) : errorMessage(e));
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
-  }, [applyProviderRename, config, enabledModels, loadError, modelIdError, providerNameDraft, refreshAuthProviders, savedConfig, t]);
+  }, [applyProviderRename, config, enabledModels, providerNameDraft, refreshAuthProviders, retryOnly, saveBlocked, t]);
+
+  const footerError = loadError ? t("models.configUnreadable", { error: loadError })
+    : enabledModels.repairContextChanged ? `enabledModels: ${t("workspace.selectProject")}`
+    : modelIdError ?? saveError ?? (enabledModels.repairPending && !saving ? `enabledModels: ${t("i18n.failed")}` : null);
+  const saveLabel = savedOk ? t("i18n.saved") : saving ? t("i18n.saving")
+    : retryOnly ? `${t("i18n.save")} enabledModels` : t("i18n.save");
 
   const providers = Object.entries(config.providers ?? {}).filter(([id, entry]) => {
     if (!isOverridesOnly(entry) || savedNames.has(id)) return true;
@@ -2606,7 +2643,9 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
           fallbackLabel={customProviderLabel(selection.name, {})}
           provider={provider}
           onChange={(p) => updateProvider(selection.name, p)}
-          onEditingNameChange={(n) => setProviderNameDraft(n === selection.name ? null : { provider: selection.name, name: n })}
+          onEditingNameChange={(n) => {
+            if (!saveLock.current) setProviderNameDraft(n === selection.name ? null : { provider: selection.name, name: n });
+          }}
           onRename={(n) => renameProvider(selection.name, n)}
           onDelete={() => deleteProvider(selection.name)}
           onAddModels={(models) => addDiscoveredModels(selection.name, models)}
@@ -2645,6 +2684,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
         }}
       >
 
+        <div style={{ display: "contents" }} inert={saving}>
         <EnabledModelsBanner controller={enabledModels} />
 
         {/* Body */}
@@ -2863,18 +2903,16 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
             </ConfigDetailStack>
           </ConfigDetail>
         </ConfigSplitView>
+        </div>
 
-        {/* Footer */}
-        <ConfigFooter status={(loadError || modelIdError || saveError) ? (
-          <span role="status" style={{ color: "var(--danger)" }}>
-            {loadError ? t("models.configUnreadable", { error: loadError }) : modelIdError ?? saveError}
-          </span>
+        <ConfigFooter status={footerError ? (
+          <span role="status" style={{ color: "var(--danger)" }}>{footerError}</span>
         ) : t("models.applyHelp")}>
           {!embedded && <ConfigButton onClick={onClose}>{t("i18n.cancel")}</ConfigButton>}
           <ConfigButton
             variant="primary"
             onClick={handleSave}
-            disabled={saving || savedOk || enabledModels.pending !== null || loadError !== null || modelIdError !== null}
+            disabled={saveBlocked}
             className={savedOk ? "is-success" : undefined}
           >
             {savedOk && (
@@ -2883,7 +2921,7 @@ export function ModelsConfig({ onClose, embedded = false, cwd = null, onDirtyCha
                 <polyline points="20 6 9 17 4 12" />
               </svg>
             )}
-             <span>{savedOk ? t("i18n.saved") : saving ? t("i18n.saving") : t("i18n.save")}</span>
+            <span>{saveLabel}</span>
           </ConfigButton>
         </ConfigFooter>
       </div>

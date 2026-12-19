@@ -16,7 +16,7 @@ import { LongLivedUiTab } from "./LongLivedUiTab";
 import { LONG_LIVED_UI_TAB_PREFIX, type LongLivedUiFeed, type LongLivedUiTab as LongLivedUiTabInfo } from "@/lib/long-lived-ui-feed";
 import { movePanelTab, orderPanelTabs, panelTabAfterClosing } from "@/lib/panel-tab-order";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
-import { dropDeletedFileTabs, movedFilePath, openFileTab, retargetFileTabId, retargetFileTabs, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, updateKeptFileTabIds, type ParkedFileWorkspace } from "./file-tab-state";
+import { dropDeletedFileTabs, movedFilePath, openFileTab, replaceFileTabSources, retargetFileTabId, retargetFileTabs, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, updateKeptFileTabIds, type ParkedFileWorkspace } from "./file-tab-state";
 import { dropFileDrafts, endFileDraft, hasUnsavedFileDraft, moveFileDrafts } from "@/lib/file-drafts";
 import { SettingsSectionIcon } from "./SettingsSectionIcon";
 import type { ProjectTrustFailure } from "./ProjectTrustDialog";
@@ -49,7 +49,7 @@ import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
 import { getInitialNavigation, linkedSessionId, withTabOpen } from "@/lib/initial-navigation";
 import { sidebarOpenAtBreakpoint, toggleSidebarOpen } from "@/lib/sidebar-open";
-import { isRemoteIoPath } from "@/lib/remote-io-path";
+import { isAnchoredFile, isRemoteIoPath } from "@/lib/remote-io-path";
 import { isSshAnchor, recalledSshKey, rememberSshKey, sshProjectLabel } from "@/lib/ssh-project";
 import { forgetRequestedCwd } from "@/lib/forget-requested-cwd";
 import { clearTabOpenSession, getTabOpen, setTabOpenNewSession, setTabOpenSession } from "@/lib/tab-session";
@@ -620,6 +620,10 @@ export function AppShell() {
   const sideTabsReadyRef = useRef(false);
   const sideTabsSavedOnWorkspaceSwitchRef = useRef(false);
   const [activeCwd, setActiveCwd] = useState<string | null>(null);
+  const effectiveNewSessionCwd = newSessionCwd ?? (selectedSession === null && activeCwd ? activeCwd : null);
+  const newSessionDraftKey = selectedSession === null && effectiveNewSessionCwd
+    ? `new:${newSessionDraftId}:${effectiveNewSessionCwd}`
+    : null;
   const activeProjectKeyRef = useRef<string | null>(null);
   const [panelTabOrder, setPanelTabOrder] = useState<string[]>([]);
   // The main chat's long-lived extension UIs, one tab each while they are open (LongLivedUiTab).
@@ -682,7 +686,7 @@ export function AppShell() {
     if (!terminalsRestored) return;
     try {
       window.sessionStorage.setItem(TERMINAL_TABS_KEY, JSON.stringify({
-        tabs: terminalTabs.map(({ id, cwd, n }) => ({ id, cwd, n })),
+        tabs: terminalTabs.map(({ id, cwd, n, sessionId }) => ({ id, cwd, n, sessionId })),
         activeId: activeFileTabId,
         open: rightPanelOpen,
       }));
@@ -717,6 +721,28 @@ export function AppShell() {
     }
     setFileTabs((prev) => saveFileViewerState(prev, tabId, viewerRevision, viewerState));
   }, []);
+
+  // Both a first message and a deletion may finish after a workspace switch.
+  const changeFileSources = useCallback((matches: (tab: Tab) => boolean, sessionId?: string) => {
+    const update = (tabs: Tab[]) => replaceFileTabSources(tabs, matches, sessionId);
+    setFileTabs(update);
+    for (const [key, workspace] of fileWorkspaceStatesRef.current) {
+      const tabs = update(workspace.tabs);
+      if (tabs !== workspace.tabs) fileWorkspaceStatesRef.current.set(key, { ...workspace, tabs });
+    }
+  }, []);
+
+  // A pending same-origin lookup can outlive the grant it would put on a tab.
+  const pendingFileLinks = useRef(new Set<{ sourceSessionId?: string | null }>());
+  const forgetLocalFileSources = useCallback((deletedIds: string[]) => {
+    if (!deletedIds.length) return;
+    const deleted = new Set(deletedIds);
+    for (const link of pendingFileLinks.current) {
+      if (link.sourceSessionId != null && deleted.has(link.sourceSessionId)) pendingFileLinks.current.delete(link);
+    }
+    changeFileSources((tab) => tab.sourceSessionId != null && deleted.has(tab.sourceSessionId)
+      && !tab.remoteSource && !isRemoteIoPath(tab.filePath));
+  }, [changeFileSources]);
 
   const changeFileWorkspace = useCallback((currentKey: string | null, nextKey: string) => {
     if (currentKey === nextKey) return;
@@ -1171,6 +1197,12 @@ export function AppShell() {
   // Called by ChatWindow when a new session gets its real id from pi
   const handleSessionCreated = useCallback((session: SessionInfo, sourceDraftKey: string) => {
     setRefreshKey((k) => k + 1);
+    // Only the originating draft can claim its unbound SSH files, once.
+    // This does not select a session whose composer the user already left.
+    if (sourceDraftKey && session.id && isSshAnchor(session.cwd)) {
+      changeFileSources((tab) => tab.sourceDraftKey === sourceDraftKey && tab.sourceSessionId == null
+        && isAnchoredFile(tab.filePath, session.cwd), session.id);
+    }
     if (activeNewSessionDraftKeyRef.current !== sourceDraftKey) return;
     invalidateWorkspaceRestore();
     activeNewSessionDraftKeyRef.current = null;
@@ -1181,7 +1213,7 @@ export function AppShell() {
       : session);
     hydrateSelectedSession(session.id);
     router.replace(`?session=${encodeURIComponent(session.id)}`, { scroll: false });
-  }, [invalidateWorkspaceRestore, router, hydrateSelectedSession]);
+  }, [changeFileSources, invalidateWorkspaceRestore, router, hydrateSelectedSession]);
 
   const deliverSessionNotification = useCallback(({
     targetSession,
@@ -1361,7 +1393,8 @@ export function AppShell() {
     if (initialLinkedSessionId) skipWorkspaceRestoreRef.current = true;
   }, [initialLinkedSessionId]);
 
-  const handleSessionDeleted = useCallback((sessionId: string) => {
+  const handleSessionDeleted = useCallback((sessionId: string, deletedIds = [sessionId]) => {
+    forgetLocalFileSources(deletedIds);
     invalidateWorkspaceRestore();
     setRefreshKey((k) => k + 1);
     // The DELETE can outlive a session switch: this callback's captured
@@ -1383,18 +1416,20 @@ export function AppShell() {
       setActiveTopPanel((panel) => panel === "debug" ? panel : null);
       router.replace(cwd ? `?cwd=${encodeURIComponent(cwd)}` : (typeof window !== "undefined" ? window.location.pathname : "/"), { scroll: false });
     }
-  }, [invalidateWorkspaceRestore, router]);
+  }, [forgetLocalFileSources, invalidateWorkspaceRestore, router]);
 
   const handleOpenFile = useCallback((
     openedPath: string,
     fileName: string,
-    options?: { sourceSessionId?: string | null; modeHint?: "diff"; target?: FileLinkTarget },
+    options?: { sourceSessionId?: string | null; remoteSource?: boolean; modeHint?: "diff"; target?: FileLinkTarget },
   ) => {
     // One form per file, so every list opens the same tab and a tree move or
     // delete finds it: a Windows path with `/`, as the tree and chat links write
     // it. The changed files carry the server's `C:\p\a.ts` (path.join).
     const filePath = normalizeFilePathSlashes(openedPath);
-    const sourceSessionId = options?.sourceSessionId;
+    const sourceDraftKey = options?.sourceSessionId == null && newSessionDraftKey && effectiveNewSessionCwd
+      && isAnchoredFile(filePath, effectiveNewSessionCwd) ? newSessionDraftKey : undefined;
+    const sourceSessionId = sourceDraftKey ? null : options?.sourceSessionId;
     const modeHint = options?.modeHint;
     const tabId = `file:${filePath}`;
     setFileTabs((prev) => openFileTab(prev, {
@@ -1404,13 +1439,15 @@ export function AppShell() {
       page: options?.target?.page,
       lines: options?.target?.lines,
       sourceSessionId,
+      sourceDraftKey,
+      remoteSource: options?.remoteSource,
       tabId,
     }));
     setActiveFileTabId(tabId);
     setRightPanelOpen(true);
     // On mobile the file panel is full-screen; close the drawer so it shows.
     if (isMobile) setSidebarOpen(false);
-  }, [isMobile]);
+  }, [effectiveNewSessionCwd, isMobile, newSessionDraftKey]);
 
   // The explorer moved, renamed or deleted an entry: open tabs of it (or of
   // anything below a folder) follow it or close, parked workspaces included.
@@ -1452,32 +1489,60 @@ export function AppShell() {
   ) => {
     if (target?.sameOrigin && cwd) {
       const generation = fileWorkspaceGenerationRef.current;
-      filePath = await resolveLinkedFilePath(filePath, cwd, sourceSessionId);
-      if (generation !== fileWorkspaceGenerationRef.current) return;
+      const link = { sourceSessionId };
+      const pending = pendingFileLinks.current;
+      pending.add(link);
+      try {
+        filePath = await resolveLinkedFilePath(filePath, cwd, sourceSessionId);
+        if (!pending.has(link) || generation !== fileWorkspaceGenerationRef.current) return;
+      } finally {
+        pending.delete(link);
+      }
     }
-    handleOpenFile(filePath, getFileName(filePath), { sourceSessionId, target });
+    handleOpenFile(filePath, getFileName(filePath), { sourceSessionId, remoteSource: Boolean(cwd && isRemoteIoPath(cwd)), target });
   }, [handleOpenFile]);
 
+  const linkedCwd = selectedSession?.cwd ?? newSessionCwd ?? activeCwd;
+  // The sidebar can report its new cwd one render after the chat changes.
+  // Never resolve that chat's SSH links against the previous local project.
+  const viewerCwd = linkedCwd && isRemoteIoPath(linkedCwd) ? linkedCwd : activeCwd;
   const handleOpenLinkedFile = useCallback((filePath: string, target?: FileLinkTarget) => {
-    void openFileLink(filePath, target, selectedSession?.id ?? null, selectedSession?.cwd ?? activeCwd);
-  }, [openFileLink, selectedSession?.id, selectedSession?.cwd, activeCwd]);
+    void openFileLink(filePath, target, selectedSession?.id, linkedCwd);
+  }, [openFileLink, selectedSession?.id, linkedCwd]);
 
-  const handleOpenTerminal = useCallback((cwd: string) => {
-    const existing = terminalTabs.find((tab) => tab.cwd === cwd);
-    const tab = existing ?? newTerminalTab(cwd);
+  const handleOpenTerminal = useCallback((cwd: string, sessionId?: string) => {
+    // An anchor alone does not distinguish two conversations' SSH keys.
+    const existing = terminalTabs.find((tab) => tab.cwd === cwd && tab.sessionId === sessionId);
+    const tab = existing ?? newTerminalTab(cwd, nextTerminalNumber(terminalTabs, cwd), sessionId);
     if (!existing) setTerminalTabs((tabs) => [...tabs, tab]);
     setActiveFileTabId(tab.id);
     setRightPanelOpen(true);
     if (isMobile) setSidebarOpen(false);
   }, [terminalTabs, isMobile]);
 
+  // Keep a bound tab pinned even when another chat is selected. A tab opened
+  // before the first message (or restored from an older build) has no pin;
+  // a new shell in that same SSH workspace now needs the conversation's id.
+  const terminalBinding = useCallback((tab: TerminalTab) => tab.sessionId ?? (
+    selectedSession?.cwd === tab.cwd && isRemoteIoPath(tab.cwd) ? selectedSession.id : undefined
+  ), [selectedSession?.cwd, selectedSession?.id]);
+
+  const handleRestartTerminal = useCallback((tab: TerminalTab) => {
+    // The close callback runs after DELETE and reads the latest render. Pin
+    // the replacement now, without changing the running terminal's sessionId.
+    const restartSessionId = terminalBinding(tab);
+    setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id && !item.closing
+      ? { ...item, closing: "restart", restartSessionId } : item));
+  }, [terminalBinding]);
+
   // A terminal's + button: another shell in the same folder, in a tab of its own.
-  const handleNewTerminal = useCallback((cwd: string) => {
-    const tab = newTerminalTab(cwd);
+  const handleNewTerminal = useCallback((source: TerminalTab) => {
+    const { cwd } = source;
+    const tab = newTerminalTab(cwd, 1, terminalBinding(source));
     // Numbered from the tabs as the update finds them, so two quick clicks get different numbers.
     setTerminalTabs((tabs) => [...tabs, { ...tab, n: nextTerminalNumber(tabs, cwd) }]);
     setActiveFileTabId(tab.id);
-  }, []);
+  }, [terminalBinding]);
 
   // Subagent work opens in a right-panel tab instead of hijacking the main chat.
   const handleOpenSubagentTab = useCallback((sessionId: string, label: string, side?: boolean) => {
@@ -1563,7 +1628,7 @@ export function AppShell() {
   }, [runningSideTabs]);
 
   const handleTerminalClosed = (tab: TerminalTab) => {
-    const replacement = tab.closing === "restart" ? newTerminalTab(tab.cwd, tab.n) : null;
+    const replacement = tab.closing === "restart" ? newTerminalTab(tab.cwd, tab.n, tab.sessionId ?? tab.restartSessionId) : null;
     const next = panelTabAfterClosing(panelStripIds, [tab.id], replacement?.id);
     setTerminalTabs((tabs) => tabs.flatMap((item) => item.id !== tab.id ? [item] : replacement ? [replacement] : []));
     setActiveFileTabId((current) => current !== tab.id ? current : next);
@@ -1635,7 +1700,7 @@ export function AppShell() {
   // An extension's ctx.shutdown() ended the session's runtime, as pi quits: leave it the
   // way a deleted session is left (the refreshed list shows whether its file remains).
   const handleSessionEnded = useCallback((sessionId: string) => {
-    handleSessionDeleted(sessionId);
+    handleSessionDeleted(sessionId, []);
     handleCloseFileTab(`agent:${sessionId}`);
   }, [handleSessionDeleted, handleCloseFileTab]);
 
@@ -1649,13 +1714,14 @@ export function AppShell() {
     clearDraft(sessionId);
     handleCloseFileTab(`agent:${sessionId}`);
     if (selectedSessionRef.current?.id === sessionId) {
+      forgetLocalFileSources([sessionId]);
       handleSelectSession(root);
       setRefreshKey((key) => key + 1);
     } else {
       handleSessionDeleted(sessionId);
     }
     return null;
-  }, [handleCloseFileTab, handleSelectSession, handleSessionDeleted]);
+  }, [forgetLocalFileSources, handleCloseFileTab, handleSelectSession, handleSessionDeleted]);
 
   // One session, one chat: opening a subagent or side chat in the main chat closes its tab.
   const selectedSessionId = selectedSession?.id;
@@ -1672,11 +1738,6 @@ export function AppShell() {
     );
   }, [selectedSession]);
 
-  // Show chat area if a session is selected, or if we have a cwd to start a new session in
-  const effectiveNewSessionCwd = newSessionCwd ?? (selectedSession === null && activeCwd ? activeCwd : null);
-  const newSessionDraftKey = selectedSession === null && effectiveNewSessionCwd
-    ? `new:${newSessionDraftId}:${effectiveNewSessionCwd}`
-    : null;
   useLayoutEffect(() => {
     activeNewSessionDraftKeyRef.current = newSessionDraftKey;
   }, [newSessionDraftKey]);
@@ -1805,6 +1866,12 @@ export function AppShell() {
   const activeFileTab = fileTabs.find((tab) => tab.id === activeFileTabId) ?? null;
   // Subagent work tabs: like files, only the active one is mounted.
   const activeAgentTab = agentTabs.find((tab) => `agent:${tab.sessionId}` === activeFileTabId) ?? null;
+  const panelSessionId = activeAgentTab?.sessionId;
+  const handleOpenPanelFile = useCallback((filePath: string, target?: FileLinkTarget) => {
+    if (!panelSessionId) return;
+    const cwd = sessionCatalog.find((session) => session.id === panelSessionId)?.cwd;
+    void openFileLink(filePath, target, panelSessionId, cwd);
+  }, [openFileLink, panelSessionId, sessionCatalog]);
   const activeLongLivedTab = longLivedTabs.find((tab) => tab.id === activeFileTabId) ?? null;
   const activeCwdName = activeCwd ? sshProjectLabel(sidebarNewSessionContext?.project.key ?? "") ?? (getFileName(activeCwd) || activeCwd) : null;
   const windowTitle = activeCwdName ? `${activeCwdName} - Pi Web` : "Pi Web";
@@ -3175,6 +3242,7 @@ export function AppShell() {
             const isActive = tab.id === activeFileTabId;
             const activeAndOpen = rightPanelOpen && isActive;
             const tabRevision = tab.viewerRevision ?? 0;
+            const { sourceSessionId } = tab;
             return (
               <div
                 key={`${fileWorkspaceGeneration}:${tab.id}:${tabRevision}`}
@@ -3183,8 +3251,8 @@ export function AppShell() {
               >
                 <FileViewer
                   filePath={tab.filePath!}
-                  cwd={activeCwd ?? undefined}
-                  sourceSessionId={tab.sourceSessionId}
+                  cwd={viewerCwd ?? undefined}
+                  sourceSessionId={sourceSessionId}
                   gitRefreshKey={explorerRefreshKey}
                   initialDisplayMode={tab.initialDisplayMode}
                   initialPage={tab.page}
@@ -3199,7 +3267,7 @@ export function AppShell() {
                   )}
                   onMentionLines={activeAndOpen ? handleFileLineMention : undefined}
                   onAtMention={handleAtMention}
-                  onOpenFile={(filePath, target) => void openFileLink(filePath, target, tab.sourceSessionId, activeCwd)}
+                  onOpenFile={(filePath, target) => void openFileLink(filePath, target, sourceSessionId, viewerCwd)}
                 />
               </div>
             );
@@ -3214,10 +3282,11 @@ export function AppShell() {
               <TerminalPanel
                 tab={tab}
                 active={rightPanelOpen && tab.id === activeFileTabId}
-                onNew={() => handleNewTerminal(tab.cwd)}
-                onRestart={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: "restart" } : item))}
+                onNew={() => handleNewTerminal(tab)}
+                onRestart={() => handleRestartTerminal(tab)}
                 onClosed={() => handleTerminalClosed(tab)}
-                onCloseError={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: undefined } : item))}
+                onCloseError={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id
+                  ? { ...item, closing: undefined, restartSessionId: undefined } : item))}
               />
             </div>
           ))}
@@ -3239,7 +3308,7 @@ export function AppShell() {
               })}
               modelsRefreshKey={modelsRefreshKey}
               quoteSelectionEnabled={quoteSelectionEnabled}
-              onOpenFile={handleOpenLinkedFile}
+              onOpenFile={handleOpenPanelFile}
               onOpenSubagent={handleOpenSubagentTab}
               onSessionForked={(newSessionId, session) => {
                 if (isMobile) setRightPanelOpen(false);

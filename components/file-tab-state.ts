@@ -38,6 +38,8 @@ interface OpenFileTabInput {
   page?: number;
   lines?: FileLineRange;
   sourceSessionId?: string | null;
+  sourceDraftKey?: string;
+  remoteSource?: boolean;
   tabId: string;
 }
 
@@ -60,6 +62,8 @@ export function openFileTab(tabs: Tab[], input: OpenFileTabInput): Tab[] {
       label: input.fileName,
       filePath: input.filePath,
       sourceSessionId: input.sourceSessionId,
+      sourceDraftKey: input.sourceDraftKey,
+      remoteSource: input.remoteSource,
       initialDisplayMode: input.modeHint,
       page: input.page,
       lines: input.lines,
@@ -72,8 +76,10 @@ export function openFileTab(tabs: Tab[], input: OpenFileTabInput): Tab[] {
     }];
   }
 
-  const sourceChanged = Boolean(
-    input.sourceSessionId && existing.sourceSessionId !== input.sourceSessionId,
+  // Explicit null means a fresh SSH workspace. An omitted source (local
+  // tree) still preserves a chat link's file-reference grant.
+  const sourceChanged = input.sourceSessionId !== undefined && (
+    existing.sourceSessionId !== input.sourceSessionId || existing.sourceDraftKey !== input.sourceDraftKey
   );
   const sourceUnchanged = !sourceChanged;
   const pageChanged = existing.page !== input.page;
@@ -86,6 +92,8 @@ export function openFileTab(tabs: Tab[], input: OpenFileTabInput): Tab[] {
     let bumpRevision = false;
     if (sourceChanged) {
       next.sourceSessionId = input.sourceSessionId;
+      next.sourceDraftKey = input.sourceDraftKey;
+      next.remoteSource = input.remoteSource;
       bumpRevision = true;
     }
     if (pageChanged) {
@@ -112,6 +120,15 @@ export function openFileTab(tabs: Tab[], input: OpenFileTabInput): Tab[] {
     if (bumpRevision) next.viewerRevision = (tab.viewerRevision ?? 0) + 1;
     return next;
   });
+}
+
+// A changed grant needs a fresh read. Ignore state reports from the old
+// viewer, including ones that arrive after its workspace was parked.
+export function replaceFileTabSources(tabs: Tab[], matches: (tab: Tab) => boolean, sourceSessionId?: string): Tab[] {
+  if (!tabs.some(matches)) return tabs;
+  return tabs.map((tab) => matches(tab)
+    ? { ...tab, sourceSessionId, sourceDraftKey: undefined, viewerRevision: (tab.viewerRevision ?? 0) + 1 }
+    : tab);
 }
 
 export function saveParkedFileViewerState(

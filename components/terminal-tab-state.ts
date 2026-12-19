@@ -3,15 +3,19 @@ export interface TerminalTab {
   cwd: string;
   /** Which of its folder's terminals this is, shown as "name (2)" from the second on. Fixed for the tab's life. */
   n: number;
+  /** Pinned at creation: tabs outlive the selected conversation. */
+  sessionId?: string;
   restored?: boolean;
   closing?: "close" | "restart";
+  /** For the replacement only. Never change a mounted PTY's binding. */
+  restartSessionId?: string;
 }
 
 export const TERMINAL_TABS_KEY = "pi-web:terminal-tabs";
 
-export function newTerminalTab(cwd: string, n = 1): TerminalTab {
+export function newTerminalTab(cwd: string, n = 1, sessionId?: string): TerminalTab {
   const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return { id, cwd, n };
+  return { id, cwd, n, ...(sessionId !== undefined ? { sessionId } : {}) };
 }
 
 /** The lowest number no open terminal of `cwd` has, so a closed terminal's number is used again. */
@@ -32,9 +36,11 @@ export function restoreTerminalTabs(raw: string | null): { tabs: TerminalTab[]; 
     for (const tab of Array.isArray(saved?.tabs) ? saved.tabs : []) {
       if (tab && typeof tab.id === "string" && /^[a-f0-9]{32}$/.test(tab.id)
         && typeof tab.cwd === "string" && tab.cwd.trim()
+        && (tab.sessionId === undefined || (typeof tab.sessionId === "string" && tab.sessionId.trim()))
         && !tabs.some((existing) => existing.id === tab.id)) {
         // Tabs saved before a folder could have several terminals have no number: each was its folder's only one.
-        tabs.push({ id: tab.id, cwd: tab.cwd, n: Number.isSafeInteger(tab.n) && tab.n > 0 ? tab.n : 1, restored: true });
+        tabs.push({ id: tab.id, cwd: tab.cwd, n: Number.isSafeInteger(tab.n) && tab.n > 0 ? tab.n : 1,
+          ...(tab.sessionId !== undefined ? { sessionId: tab.sessionId } : {}), restored: true });
       }
     }
     return { tabs, activeId: tabs.some((tab) => tab.id === saved.activeId) ? saved.activeId : null, open: saved?.open === true };

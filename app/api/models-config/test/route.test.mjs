@@ -70,6 +70,23 @@ test("Test model prepares the probe like a chat request: auth and models.json he
   assert.match(request.headers.get("x-opencode-session") ?? "", /^[0-9a-f-]{36}$/);
 });
 
+test("Test model trims only the outer whitespace of the upstream model ID", async (t) => {
+  const ids = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    ids.push((await new Request(input, init).json()).model);
+    return completionStream();
+  });
+  const response = await POST(new Request("http://localhost/api/models-config/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Host: "localhost" },
+    body: JSON.stringify({ providerName: "relay", model: { id: "  nested/fast model:7b \t" },
+      provider: { api: "openai-completions", baseUrl: "https://synthetic.invalid/v1", apiKey: "fixture" } }),
+  }));
+  const result = await response.json();
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(ids, ["nested/fast model:7b"]);
+});
+
 test("Test model runs a `!command` key once", { skip: process.platform === "win32" }, async (t) => {
   const counter = join(testAgentDir, "key-command-runs");
   t.mock.method(globalThis, "fetch", async () => completionStream());

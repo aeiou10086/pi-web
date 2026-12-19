@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { ModelsConfigReadError, readModelsConfig, writeModelsConfig } from "@/lib/models-config-store";
 import { ContextWindowError, normalizeContextWindowOverrides } from "@/lib/model-context";
+import { findModelIdIssue, trimModelIds } from "@/lib/model-ids";
 import { checkProviderEntries, ProviderEntryError } from "@/lib/model-provider-check";
 import { checkImageMaxBytes, ImageMaxBytesError } from "@/lib/model-image-limits";
 import { checkSamplingParams, SamplingParamsError } from "@/lib/model-sampling-params";
@@ -22,6 +23,14 @@ export async function PUT(req: Request) {
   try {
     const body = await req.json() as Record<string, unknown>;
     const config = normalizeContextWindowOverrides(body);
+    const issue = findModelIdIssue(config);
+    if (issue) {
+      const error = issue.type === "duplicate"
+        ? `Duplicate model ID ${issue.id} in ${issue.providerName}`
+        : `Model ID is required in ${issue.providerName}`;
+      return NextResponse.json({ error }, { status: 400 });
+    }
+    trimModelIds(config);
     checkProviderEntries(config);
     checkImageMaxBytes(config);
     checkSamplingParams(config);

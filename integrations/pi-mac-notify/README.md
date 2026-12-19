@@ -10,8 +10,10 @@ SDK 1.10.0 的 Web 扩展运行在 TUI 模式，只接受 `PIWEB_ROLE=prod` 或 
 
 - `agent_end` 只结束一次底层循环。`auto_retry_*` 和 `agent_end.willRetry` 属于会话订阅事件，扩展收不到。扩展不解析错误文字，也不自行重试。
 - 例如 429 后，只有 `message_end`、`turn_end`、`agent_end` 一致指向无内容的 assistant 错误，且该轮没有流式更新、输出用量或工具结果，才暂不判死。下一次 `agent_start` 后，首个 `turn_end.context.contextEntries` 必须能按上次 `messageEntryId` 找到原消息条目，且其投影 `messages` 为空。缺条目不等于已省略。连续重试逐次核对；此前已成功的工具轮不算失败轮的局部输出。
-- 明确的 RPC `streamingBehavior=steer` 更新同一任务，包括退避期间。按输入和后续 `message_end` 的 `user` 消息逐条核销，并核对 `agent_end` 的用户消息数，不保存或比较正文。`followUp`、重叠普通输入、未投递或来源不明的追加消息均跳过通知。SDK 没有逐条关联 ID，计数不能证明消息内容相同。
-- 仅当最终 assistant 以 `stop` 结束且有非空文本、工具全部成功、`agent_before_settle` 为 `completed` 且不继续、无待处理消息、`agent_settled.aborted=false` 且会话空闲时，才提交一次。任何取消信号、最终失败、失败轮局部输出、工具失败或缺少恢复证据都不能被后续成功覆盖。
+- 在本版宿主中，插件通过会话独立的事件总线探测 `pi-web/v1/task-idle-probe`，只在收到同一会话的 `pi-web/v1/task-idle` 后才消费一次已核实的结算。宿主不执行原生通知；插件未加载、纯聊天、子会话、侧聊天和手动停止均不从宿主发送。旧版无此事件的宿主仍按 SDK 结算，不能据此判断后台子任务是否结束。
+- 父会话先结算而后台子任务未结束时，仅暂存待定的标题和会话 ID。后续无新输入的运行必须收到状态为 `completed` 的 `pi-web:subagent-notification` 自定义消息才继承资格。子报告失败、取消或状态不明均不通知。只有最后一次汇总真正结束后才通知；显式停止（包含等待子任务时的 `pi-web/v1/task-stop`）、换会话、重载、关闭时不补发。运行时销毁后不扫描历史补报。
+- 按已投递的 RPC `steer` 和 `followUp` 逐条核销，并核对 `agent_end` 的用户消息数，不保存或比较正文。重叠普通输入、撤回后未投递或来源不明的追加消息均跳过。SDK 没有逐条关联 ID，计数不能证明消息内容相同。
+- 每轮单独核对工具调用 ID，允许跨轮复用。中间的工具错误只可由后续完整、全部成功的工具批次解除；同批其他工具成功、只输出文字、缺少工具结果均不能覆盖工具失败。最终 assistant 必须以 `stop` 结束且有非空文本、`agent_before_settle` 为 `completed` 且不继续、无待处理消息、`agent_settled.aborted=false` 且会话空闲。最终失败、取消、截断或未证明已恢复的模型错误不会通知。
 
 在 Pi Web 的「插件管理」选择全局范围，输入本机 `integrations/pi-mac-notify/web/` 目录的实际绝对路径，安装并启用。保留 `package.json` 和 `notify.js`，不要再单独加载脚本。停用或移除也在该界面操作；变更后重新加载会话。全局包也会影响共享配置的其他 RPC 客户端，纯聊天模式不加载扩展。
 

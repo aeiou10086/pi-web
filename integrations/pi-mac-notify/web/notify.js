@@ -67,9 +67,41 @@ export function createWebNotifier(pi, options = {}) {
   const managed = role === 'prod' || role === 'staging';
   let enabled = true;
   let task;
+  let waiting;
+  let hosted = false;
+  let child = false;
   let attempts = 0;
   let lastSubmission = 'none';
 
+  async function submit(title) {
+    attempts++;
+    try {
+      const status = await send({ title });
+      lastSubmission = SUBMISSION_STATES.has(status) ? status : 'submission-unknown';
+    } catch { lastSubmission = 'submission-unknown'; }
+  }
+
+  // One bus per Web session. The wrapper withholds idle for children, side
+  // chats, stopped parents and parents whose background work is not done.
+  // Consume a matching success once, synchronously, before the native call.
+  if (managed && pi.events?.on && pi.events?.emit) {
+    pi.events.emit('pi-web/v1/task-idle-probe', () => { hosted = true; });
+    if (hosted) pi.events.on('pi-web/v1/task-stop', invalidate);
+    if (hosted) pi.events.on('pi-web/v1/task-idle', event => {
+      if (!enabled || !waiting || waiting.id !== event?.sessionId) return;
+      const { title } = waiting;
+      waiting = undefined;
+      return submit(title);
+    });
+  }
+
+  function newTask(mode, needsReport = false) {
+    return {
+      mode, needsReport, attempt: undefined, pendingInputs: 0, boundaryOK: false,
+      cancelled: false, failed: false, unsafe: false, signals: new Map(), tools: new Map(),
+      toolFailure: false, batchFailure: false,
+    };
+  }
   function dispose(t) {
     for (const [signal, handler] of t.signals) {
       try { signal.removeEventListener('abort', handler); } catch { /* fail closed below */ }
@@ -78,6 +110,7 @@ export function createWebNotifier(pi, options = {}) {
     t.tools.clear();
   }
   function invalidate() {
+    waiting = undefined;
     if (task) dispose(task);
     task = undefined;
   }
@@ -121,7 +154,10 @@ export function createWebNotifier(pi, options = {}) {
     return value;
   }
   function finishTool(t, id, isError) {
-    if (isError === true) t.failed = true;
+    if (isError === true) {
+      if (t.mode === 'tui') t.batchFailure = true;
+      else t.failed = true;
+    }
     else if (isError !== false) t.unsafe = true;
     // A result without an observed call/start is not proof of completion.
     if (typeof id !== 'string' || !t.tools.has(id)) { t.unsafe = true; return; }
@@ -176,15 +212,21 @@ export function createWebNotifier(pi, options = {}) {
     try {
       const attempt = task.attempt;
       if (!attempt || attempt.closed || attempt.errorId) { task.unsafe = true; return; }
+      if (event.message?.role === 'custom' && event.message.customType === 'pi-web:subagent-notification') {
+        const report = event.message.details;
+        if (report?.kind !== 'pi-web-subagent' || !validEntryId(report.sessionId) || report.status !== 'completed') {
+          task.failed = true;
+        } else task.needsReport = false;
+      }
       if (event.message?.role === 'assistant') {
         if (attempt.messageReason !== undefined) task.unsafe = true;
         attempt.messageReason = event.message.stopReason;
         attempt.initialInput = false;
       } else if (event.message?.role === 'user' && task.mode === 'tui') {
         // Only the first loop has an original prompt. A continuation can
-        // receive user messages only against previously observed RPC steers.
+        // receive user messages only against previously observed RPC queue inputs.
         if (attempt.initialInput) attempt.initialInput = false;
-        else if (task.pendingSteers > 0) task.pendingSteers--;
+        else if (task.pendingInputs > 0) task.pendingInputs--;
         else task.unsafe = true;
         attempt.users++;
       }
@@ -224,6 +266,15 @@ export function createWebNotifier(pi, options = {}) {
         if (result?.role !== 'toolResult') task.unsafe = true;
         else observeMessage(task, result);
       }
+      if (task.mode === 'tui' && task.tools.size) {
+        // Tool ids are local to one turn. A failed batch is recoverable only
+        // after a later complete, successful tool batch, never a sibling or
+        // a text-only reply. An unaccounted call always vetoes the task.
+        if ([...task.tools.values()].some(done => !done)) task.unsafe = true;
+        task.toolFailure = task.batchFailure;
+        task.batchFailure = false;
+        task.tools.clear();
+      }
       if (outcome === 'error' && task.mode === 'tui' && messageReason === 'error' &&
           emptyError(message) && !attempt.streamed && toolResults.length === 0 && validEntryId(messageEntryId)) {
         attempt.errorId = messageEntryId;
@@ -235,37 +286,45 @@ export function createWebNotifier(pi, options = {}) {
   });
 
   pi.on('input', (event, ctx) => {
-    if (!enabled || !isWeb(ctx)) return;
-    if (task && (event.source !== 'rpc' || event.streamingBehavior !== 'steer')) {
+    if (!enabled || child || !isWeb(ctx)) return;
+    waiting = undefined;
+    // A handled or refused input can have no agent_start at all.
+    if (task?.mode === 'tui' && !task.attempt && event.streamingBehavior === undefined) invalidate();
+    const queued = event.streamingBehavior === 'steer' || (task?.mode === 'tui' && event.streamingBehavior === 'followUp');
+    if (task && (event.source !== 'rpc' || !queued)) {
       task.unsafe = true;
       return;
     }
     if (event.source !== 'rpc') return;
     if (task) {
       // input precedes queue acceptance. Count deliveries, never prompt text.
-      if (task.mode === 'tui') task.pendingSteers++;
+      if (task.mode === 'tui') task.pendingInputs++;
       captureSignal(task, ctx);
       return;
     }
     // Do not retain input, images, history, tool data or any credential.
     if (typeof event.text !== 'string') return;
     const text = event.text.trim();
-    if (!text || text.startsWith('/') || text.startsWith('!')) return;
+    if ((!text && !(ctx.mode === 'tui' && event.images?.length)) || text.startsWith('/') || text.startsWith('!')) return;
     if (event.streamingBehavior !== undefined) return;
     // First input may occur during prompt preflight. Do not assume isIdle=true.
-    task = {
-      mode: ctx.mode, attempt: undefined, pendingSteers: 0, boundaryOK: false,
-      cancelled: false, failed: false, unsafe: false, signals: new Map(), tools: new Map(),
-    };
+    task = newTask(ctx.mode);
     captureSignal(task, ctx);
   });
 
   pi.on('agent_start', (_event, ctx) => {
+    // The parent can be woken without an input event. Only inherit a still
+    // unsent successful parent, and require a real child report in this run.
+    if (!task && waiting) {
+      const prior = waiting;
+      waiting = undefined;
+      if (ctx.mode === 'tui' && ctx.sessionManager?.getSessionId?.() === prior.id) task = newTask('tui', true);
+    }
     if (!task) return;
     if (!isWeb(ctx) || task.mode !== ctx.mode) { invalidate(); return; }
     if (task.attempt && !task.attempt.closed) task.unsafe = true;
     task.attempt = {
-      previousErrorId: task.attempt?.errorId, initialInput: !task.attempt, users: 0,
+      previousErrorId: task.attempt?.errorId, initialInput: !task.attempt && !task.needsReport, users: 0,
       closed: false, streamed: false,
     };
     task.boundaryOK = false;
@@ -284,7 +343,9 @@ export function createWebNotifier(pi, options = {}) {
       let users = 0;
       for (const [index, message] of event.messages.entries()) {
         if (message?.role === 'user') users++;
-        observeMessage(task, message);
+        // SDK 1.10 repeats the whole loop here. Reapplying its tool results
+        // would merge distinct turns and revive errors already recovered.
+        if (task.mode !== 'tui') observeMessage(task, message);
         if (emptyError(message) && (index !== event.messages.length - 1 || !attempt.errorId)) task.failed = true;
       }
       if (task.mode === 'tui' && users !== attempt.users) task.unsafe = true;
@@ -311,20 +372,30 @@ export function createWebNotifier(pi, options = {}) {
       captureSignal(t, ctx);
       eligible = enabled && isWeb(ctx) && t.mode === ctx.mode && (event.aborted === false ||
         (ctx.mode === 'rpc' && event.aborted === undefined)) && t.attempt?.closed && !t.attempt.errorId && t.boundaryOK &&
-        !t.cancelled && !t.failed && !t.unsafe && t.pendingSteers === 0 && t.signals.size > 0 &&
+        !t.cancelled && !t.failed && !t.unsafe && !t.needsReport && !t.toolFailure && !t.batchFailure &&
+        t.pendingInputs === 0 && t.signals.size > 0 &&
         [...t.tools.values()].every(completed => completed === true) &&
         [...t.signals.keys()].every(signal => signal.aborted === false) &&
         ctx.isIdle() === true && ctx.hasPendingMessages() === false;
     } catch { eligible = false; }
     dispose(t);
     if (!eligible) return;
-    attempts++;
-    try {
-      const status = await send({ title: sessionTitle(pi, ctx) });
-      lastSubmission = SUBMISSION_STATES.has(status) ? status : 'submission-unknown';
-    } catch { lastSubmission = 'submission-unknown'; }
+    const title = sessionTitle(pi, ctx);
+    if (hosted && t.mode === 'tui') {
+      const id = ctx.sessionManager?.getSessionId?.();
+      if (validEntryId(id)) waiting = { id, title };
+      return;
+    }
+    await submit(title);
   });
-  for (const name of ['session_start', 'session_before_switch', 'session_before_fork', 'session_before_tree', 'session_tree', 'session_shutdown']) {
+  pi.on('session_start', (_event, ctx) => {
+    invalidate();
+    // Newly dispatched children may load user extensions without a Web bus.
+    // Consult metadata only, once, not the transcript on every model turn.
+    child = managed && ctx.mode === 'tui' && !hosted && Boolean(ctx.sessionManager?.getEntries?.().some(entry =>
+      entry.type === 'custom' && ['pi-web:subagent', 'pi-web:side'].includes(entry.customType)));
+  });
+  for (const name of ['session_before_switch', 'session_before_fork', 'session_before_tree', 'session_tree', 'session_shutdown']) {
     pi.on(name, invalidate);
   }
   return {

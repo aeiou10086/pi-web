@@ -146,8 +146,8 @@ function stringArray(value: unknown): string[] | null {
  * patterns against the bare model id too, so `stepfun/*` also matches
  * `commandcode`'s `stepfun/Step-5-Preview`), and renaming a model to an id with
  * a slash drops it out of `provider/*` entirely. So re-resolve, cut entries
- * back to the provider their prefix names, and restore the providers that were
- * fully enabled before the save.
+ * back to the provider their prefix names, and repair explicit whole-provider
+ * switches that were fully enabled before the save.
  */
 async function resyncAfterModelsConfigSave(
   context: RequestContext,
@@ -166,22 +166,22 @@ async function resyncAfterModelsConfigSave(
   const renamed = renameProviderPatterns(renameModelPatterns(original, modelRenames), renames);
   let current = renamed === original
     ? input
-    : await buildEnabledModelsInput(renamed, context.models, { withProviderGlobs: true });
+    : await buildEnabledModelsInput(renamed, context.models);
 
   if (original && options.deletedModels.length) {
-    current = await removeDeletedModelPatterns(current, original, options.deletedModels, context.modelRuntime.getModels());
+    // The full catalog includes signed-out providers; only getAvailable also
+    // includes deferred extension registrations.
+    current = await removeDeletedModelPatterns(current, original, options.deletedModels,
+      [...context.modelRuntime.getModels(), ...context.models]);
   }
-  const constrained = constrainProviderEntries(current);
-  if (constrained.ok && constrained.changed) {
-    current = await buildEnabledModelsInput(constrained.patterns, context.models, { withProviderGlobs: true });
+  // Use the runtime's provider identity here, not the first slash in a
+  // reference: relay/team is not a nested model of relay.
+  const providers = new Map<string, string[]>();
+  for (const id of fullyEnabled) {
+    const provider = renames.find((rename) => rename.from === id)?.to ?? id;
+    providers.set(provider, context.models.filter((model) => model.provider === provider).map(modelRef));
   }
-
-  // A provider that was fully enabled before the save stays fully enabled, even
-  // when a model of it was renamed out of the glob that used to cover it.
-  const refs = fullyEnabled
-    .map((id) => renames.find((rename) => rename.from === id)?.to ?? id)
-    .flatMap((id) => context.models.filter((model) => model.provider === id).map(modelRef));
-  const edit = setModelsEnabled(current, refs, true);
+  const edit = constrainProviderEntries(current, providers);
   if (!edit.ok) return edit;
   return { ok: true, patterns: edit.patterns, changed: !samePatternList(edit.patterns, original) };
 }
@@ -225,7 +225,7 @@ export async function PUT(req: Request) {
       );
     }
 
-    const input = await buildEnabledModelsInput(patterns, context.models, { withProviderGlobs: true });
+    const input = await buildEnabledModelsInput(patterns, context.models, { withProviderGlobs: op !== "resync" });
     let edit;
     if (op === "clear") {
       edit = clearEnabledModels(input);
@@ -239,6 +239,12 @@ export async function PUT(req: Request) {
       if (!renames || !modelRenames || !isDeletedModelList(deletedModels) || !fullyEnabled) {
         return Response.json({ error: "Invalid resync payload" }, { status: 400 });
       }
+      // A load failure can look like an empty scope (a successful no-op)
+      // or missing models (an unsafe deletion). Neither is a valid resync.
+      const [loadError] = context.settingsManager.drainErrors();
+      if (loadError) throw loadError.error;
+      const modelError = context.modelRuntime.getError();
+      if (modelError) return Response.json({ error: modelError }, { status: 409 });
       edit = await resyncAfterModelsConfigSave(context, input, { renames, modelRenames, deletedModels, fullyEnabled });
     } else {
       let refs: string[];

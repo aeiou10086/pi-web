@@ -9,6 +9,7 @@ import {
   isFilePathAllowed,
   isWindowsAbsolutePath,
 } from "@/lib/file-access";
+import { isRemoteStoragePath, resolvesToRemoteStorage } from "@/lib/remote-storage";
 import { readOnlyGitEnvironment } from "@/lib/git-environment";
 import { buildEntriesFromFiles, filterFileEntries, type FileIndexEntry } from "@/lib/file-fuzzy";
 import { isHiddenOutsideGit } from "@/lib/file-tree-visibility";
@@ -119,7 +120,7 @@ export async function GET(req: NextRequest) {
     const query = req.nextUrl.searchParams.get("q")?.slice(0, MAX_QUERY_LENGTH) ?? "";
 
     const allowedRoots = await getAllowedFileRoots();
-    if (!isFilePathAllowed(cwd, allowedRoots)) {
+    if (isRemoteStoragePath(cwd) || !isFilePathAllowed(cwd, allowedRoots)) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 
@@ -132,7 +133,7 @@ export async function GET(req: NextRequest) {
     if (!stat.isDirectory()) {
       return NextResponse.json({ error: "Not a directory" }, { status: 400 });
     }
-    if (!isExistingFilePathAllowed(cwd, allowedRoots)) {
+    if (!isExistingFilePathAllowed(cwd, allowedRoots) || resolvesToRemoteStorage(cwd)) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 

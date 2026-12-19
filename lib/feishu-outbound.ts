@@ -32,8 +32,10 @@ export async function sendFeishuCompletionNotification(
   if (!config || manager.getSessionId() !== sessionId) return;
   const qa = readSessionQA(manager.getBranch());
   if (!qa.answerId) return;
-  const name = preview((sessionName?.trim() || qa.firstPrompt || sessionId).split("\n", 1)[0], 40);
-  const number = registerFeishuSession(config, sessionId, name, qa.answerId);
+  // The prompt-derived preview is for this notification only, not the durable registry.
+  const title = sessionName?.trim();
+  const name = preview((title || qa.firstPrompt || sessionId).split("\n", 1)[0], 40);
+  const number = registerFeishuSession(config, sessionId, title ? name : sessionId, qa.answerId);
   if (number === null) return;
 
   const lines = [

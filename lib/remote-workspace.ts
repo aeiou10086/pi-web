@@ -313,9 +313,12 @@ export function runRemoteCommand(
   options: {
     connectTimeoutSeconds?: number;
     onData?: (data: Buffer) => void;
+    /** Deliver stdout instead of keeping a second, unbounded copy of shell output. */
+    streamStdout?: (data: Buffer) => void;
     signal?: AbortSignal;
   } = {},
 ): Promise<SshRunResult> {
+  if (options.signal?.aborted) return Promise.resolve({ code: null, stdout: "", stderr: "" });
   return new Promise((resolvePromise) => {
     const args = [
       "-o", "BatchMode=yes",
@@ -346,11 +349,14 @@ export function runRemoteCommand(
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
     child.stdout.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      stdout += buffer.toString();
+      if (options.streamStdout) options.streamStdout(buffer);
+      else stdout += buffer.toString();
       options.onData?.(buffer);
     });
     child.stderr.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       stderr += buffer.toString();
       options.onData?.(buffer);
@@ -373,11 +379,16 @@ export function createRemoteBashOperations(
 } {
   return {
     exec: async (command, _cwd, options) => {
-      const remoteCommand = `cd ${quotePosixShellArg(remoteCwd)} && ${command}`;
-      const result = await runRemoteCommand(target, remoteCommand, { signal: options.signal });
-      // Strip the remote login shell's locale warning so it doesn't pollute output.
-      const output = stripLocaleNoise(`${result.stdout}${result.stderr}`);
-      if (output) options.onData(Buffer.from(output));
+      // Merge at the source: two SSH channels cannot recover the order of writes.
+      // A failed cd must stop the whole script, including commands after a ';'.
+      const remoteCommand = `exec 2>&1\ncd ${quotePosixShellArg(remoteCwd)} || exit $?\n${command}`;
+      const result = await runRemoteCommand(target, remoteCommand, {
+        signal: options.signal, streamStdout: options.onData,
+      });
+      // Only login/transport diagnostics go through the locale filter. User
+      // output (including intentional whitespace and LC_ALL) is already sent.
+      const diagnostic = stripLocaleNoise(result.stderr);
+      if (diagnostic) options.onData(Buffer.from(diagnostic));
       return { exitCode: result.code };
     },
   };

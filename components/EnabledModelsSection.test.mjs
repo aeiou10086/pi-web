@@ -77,6 +77,59 @@ test("a queued resync waits for the write and notifies open chats even after Set
   assert.equal(notifications, 2);
 });
 
+test("retrying a failed repair does not adopt a fuzzy match as a fully enabled provider", async (t) => {
+  for (const key of ["useState", "useRef", "useCallback", "useEffect"]) t.mock.method(React, key, shim[key]);
+  const { useEnabledModels } = await jiti.import("./EnabledModelsSection.tsx");
+  const savedWindow = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = savedWindow; });
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    if (init.body) {
+      writes.push(JSON.parse(init.body));
+      if (writes.length === 1) return Response.json({ error: "write failed" }, { status: 500 });
+    }
+    return Response.json(view(writes.length === 0
+      ? [entry("fast", true), entry("fast-v2", false), entry("slow", true)]
+      : [entry("fast-v2", true), entry("slow", true)]));
+  });
+  const hook = shim.renderHook(useEnabledModels, "/project");
+  t.after(() => hook.unmount());
+  const step = () => new Promise((resolve) => setImmediate(resolve));
+  await step();
+  hook.flush();
+  const deleted = [{ provider: "anthropic", id: "fast" }];
+  const before = hook.result;
+  await assert.rejects(before.resync([], [], deleted), /write failed/);
+  hook.flush();
+  await step();
+  hook.flush();
+  assert.equal(hook.result.view.availableTotal, 2);
+  assert.equal(hook.result.repairPending, true);
+  before.setProvider("other", true);
+  hook.result.setModels("other/one", ["other/one"], false);
+  hook.result.clearScope();
+  hook.result.pruneStale();
+  await step();
+  assert.equal(writes.length, 1, "no scope edit can overwrite the pending repair");
+  hook.rerender("/different-project");
+  assert.equal(hook.result.repairContextChanged, true);
+  await assert.rejects(hook.result.resync([], [], [], true), /enabledModels/);
+  assert.equal(writes.length, 1);
+  hook.rerender("/project");
+  assert.equal(hook.result.repairContextChanged, false);
+  await hook.result.resync([], [], [], true);
+  assert.deepEqual(writes[1], writes[0], "retry uses the original deletions as well as the original provider intent");
+  assert.deepEqual(writes[1].fullyEnabled, []);
+  hook.flush();
+  assert.equal(hook.result.repairPending, false);
+  await hook.result.resync([], [], []);
+  assert.deepEqual(writes[2].fullyEnabled, ["anthropic"]);
+  hook.result.setProvider("other", true);
+  await step();
+  assert.equal(writes[3].op, "provider");
+});
+
 test("the filter matches model ids and display names", () => {
   const models = [entry("sonnet", true), entry("opus", false)];
   assert.deepEqual(filterEnabledModels(models, "opu").map((model) => model.id), ["opus"]);

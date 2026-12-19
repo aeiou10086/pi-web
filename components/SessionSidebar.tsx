@@ -261,7 +261,7 @@ interface Props {
   skipInitialProjectSelection?: boolean;
   onInitialRestoreDone?: () => void;
   refreshKey?: number;
-  onSessionDeleted?: (sessionId: string) => void;
+  onSessionDeleted?: (sessionId: string, deletedIds?: string[]) => void;
   selectedCwd?: string | null;
   onCwdChange?: (
     cwd: string | null,
@@ -272,7 +272,7 @@ interface Props {
   /** The explorer moved or renamed an entry (lexical paths, as tabs hold them). */
   onFileEntryMoved?: (from: string, to: string) => void;
   onFileEntryDeleted?: (path: string) => void;
-  onOpenTerminal?: (cwd: string) => void;
+  onOpenTerminal?: (cwd: string, sessionId?: string) => void;
   explorerRefreshKey?: number;
   onExplorerRefresh?: () => void;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
@@ -2583,8 +2583,14 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     onMoveGroup: moveProject,
   } as const;
 
-  const explorerCwd = selectedCwd ?? selectedCwdProp ?? null;
+  // Project selection and chat selection can settle on different renders.
+  // Don't issue an unbound SSH listing (or a local one) during that handoff.
+  const pendingCwd = selectedCwd ?? selectedCwdProp ?? null;
+  const switchingSsh = selectedCwdProp && pendingCwd && pendingCwd !== selectedCwdProp
+    && (isRemoteIoPath(selectedCwdProp) || isRemoteIoPath(pendingCwd));
+  const explorerCwd = switchingSsh ? null : pendingCwd;
   const sshFiles = Boolean(explorerCwd && isRemoteIoPath(explorerCwd));
+  const explorerSessionId = sshFiles ? selectedSessionId ?? undefined : undefined;
   const changedFilesTitle = explorerCwd && changesCount > 0 ? t("sidebar.changedFiles", { count: changesCount }) : undefined;
   // The changes view's key turns disabled once nothing is changed (a
   // commit, a revert), under a keyboard user too. The browser blurs it to
@@ -2625,7 +2631,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   const keyIconSize = stacked ? 13 : 14;
   const terminalButton = (
     <ToolbarIconButton
-      onClick={() => { if (explorerCwd) onOpenTerminal?.(explorerCwd); }}
+      onClick={() => { if (explorerCwd) onOpenTerminal?.(explorerCwd, explorerSessionId); }}
       disabled={!explorerCwd || !onOpenTerminal}
       title={t("terminal.open")}
     >
@@ -3069,6 +3075,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
               <FileExplorer
                 ref={fileExplorerRef}
                 cwd={explorerCwd}
+                sessionId={explorerSessionId}
                 onOpenFile={onOpenFile ?? (() => {})}
                 onToast={showFileToast}
                 fileManager={fileManagerReveal}

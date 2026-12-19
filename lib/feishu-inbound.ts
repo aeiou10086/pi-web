@@ -59,7 +59,9 @@ async function forward(config: FeishuAppConfig, number: number, sessionId: strin
   // A stale path, a rebind or a changed registry must not reroute a prompt.
   if (session.sessionId !== sessionId || !session.isAlive() || session.hasSuppressedCompletionNotifications()
     || !listFeishuSessions(config).some((s) => s.number === number && s.sessionId === sessionId)) throw new Error();
-  await session.send({ type: "prompt", message });
+  // Admission is serialized inside the wrapper. Even two arrivals that both see
+  // idle can start and join one run; the SDK chooses on this single submission.
+  await session.send({ type: "prompt", message, streamingBehavior: "steer" });
 }
 
 async function handleMessage(config: FeishuAppConfig, event: FeishuReceiveEvent): Promise<void> {

@@ -31,4 +31,4 @@ python3 -B ops/piweb-resume-after-switch.test.py
 - 聊天、终端、文件监视三类常驻 SSE 在 HTTP/1.1 下合计最多使用 4 个名额：两个共享、聊天和侧栏各有一个前台名额。通过同源 Web Locks 协调标签页；不支持时只允许聚焦页面使用。已确认使用 HTTP/2 或 HTTP/3 时不施加此限制。预算并不限制登录流程、下载、旧标签页或其他应用的流量。**上线后要刷新所有旧 Pi Web 标签页**，旧版脚本不会自动参与协调。
 - 不可见的终端面板释放输出连接，挂载期间通过短请求续租原 PTY 或保留已退出终端的末尾输出。恢复时从已有 offset 继续，不重发输入。原有的 128 KiB 级滚动缓冲和两分钟失联过期机制仍适用；浏览器长期冻结也可能导致续租中断。
 - 原请求尚未发出时，Stop 在本地取消并恢复草稿；等待确认期间的插入按序发送。已发请求遇到不确定结果时不自动重发。Stop 未确认会提示用户，超时不会让旧的 Stop 留在浏览器队列里继续等。收到超时提示不等于服务端已停止，请先检查该回合状态。
-- 回归：`python3 -B ops/piweb-retire.test.py`；`node --experimental-strip-types --test hooks/prompt-admission.test.mjs lib/terminal-manager.test.mjs`；`PIWEB_BROWSER_CHANNEL=msedge node e2e/control-liveness.mjs`（隔离浏览器、模拟前台焦点、随机回环端口、无真实模型）。
+- 回归：`python3 -B ops/piweb-retire.test.py`；`node --experimental-strip-types --test hooks/prompt-admission.test.mjs lib/terminal-manager.test.mjs`；`node e2e/control-liveness.mjs`（Playwright 自带的 Chromium Headless Shell、模拟前台焦点、随机回环端口、无真实模型）。macOS 上这些回归不用系统 Edge，临时配置仍可能触发账号钥匙串弹窗。用临时 HOME 时需显式传入已安装的 `PLAYWRIGHT_BROWSERS_PATH`；缺少对应版本时停止，不回退到系统浏览器。

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isWindowsAbsolutePath } from "@/lib/paths";
-import { listAtPath } from "@/lib/path-listing";
+import { listAtPath, parseAtPath } from "@/lib/path-listing";
+import { isRemoteStoragePath, resolvesToRemoteStorage } from "@/lib/remote-storage";
 
 const MAX_PATH_LENGTH = 500;
 /** Mid-typing prefixes name no directory yet; without entries that is not an error. */
@@ -28,6 +29,13 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    // Completion is local-only. Even an absolute prefix must not switch a
+    // remote conversation to listing directories on the web host.
+    const directory = parseAtPath(cwd, raw)?.directory;
+    if (isRemoteStoragePath(cwd) || resolvesToRemoteStorage(cwd)
+      || (directory && (isRemoteStoragePath(directory) || resolvesToRemoteStorage(directory)))) {
+      return NextResponse.json({ error: "Access denied" }, { status: 403 });
+    }
     return NextResponse.json(await listAtPath(cwd, raw));
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";

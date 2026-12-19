@@ -15,7 +15,7 @@ export const runtime = "nodejs";
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json() as { id?: unknown; cwd?: unknown; cols?: unknown; rows?: unknown };
+    const body = await req.json() as { id?: unknown; cwd?: unknown; cols?: unknown; rows?: unknown; sessionId?: unknown };
     if (body.id !== undefined && (typeof body.id !== "string" || !/^[a-f0-9]{32}$/.test(body.id))) {
       return NextResponse.json({ error: "Invalid terminal id" }, { status: 400 });
     }
@@ -24,7 +24,10 @@ export async function POST(req: Request) {
     }
     const cwd = resolve(body.cwd);
     if (hasParentDirectorySegment(body.cwd)) throw new RemoteIoError();
-    const remote = await resolveRemoteFile(body.cwd);
+    if (body.sessionId !== undefined && (typeof body.sessionId !== "string" || !body.sessionId.trim())) {
+      return NextResponse.json({ error: "Invalid session id" }, { status: 400 });
+    }
+    const remote = await resolveRemoteFile(body.cwd, body.sessionId);
     const cols = typeof body.cols === "number" ? body.cols : 80;
     const rows = typeof body.rows === "number" ? body.rows : 24;
     const terminalId = body.id as string | undefined;

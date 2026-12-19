@@ -15,6 +15,10 @@ export interface Tab {
   kind?: "terminal" | "agent" | "side" | "extension";
   closing?: boolean;
   sourceSessionId?: string | null;
+  /** Only the SSH composer that opened this file may promote it to a session. */
+  sourceDraftKey?: string;
+  /** An absolute link from SSH may look local even though it must stay denied. */
+  remoteSource?: boolean;
   initialDisplayMode?: FileViewerDisplayMode;
   /** PDF page requested by the link that opened this tab (`#page=N`). */
   page?: number;

@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   computeEnabledModelsState,
+  modelPatternBase,
   modelRefProvider,
   type DeletedModel,
   type EnabledModelsInput,
@@ -44,14 +45,14 @@ export function modelRef(model: { provider: string; id: string }): string {
  */
 export async function resolvePatternMatches(
   patterns: readonly string[],
-  models: readonly Model<Api>[],
+  models: readonly Pick<Model<Api>, "provider" | "id">[],
 ): Promise<PatternResolution[]> {
   const snapshotRuntime = { getAvailable: async () => models } as ModelRuntime;
   const resolutions: PatternResolution[] = [];
   for (const pattern of patterns) {
     let scopedModels: { model: Model<Api>; thinkingLevel?: string }[] = [];
     try {
-      ({ scopedModels } = await resolveModelScopeWithDiagnostics([pattern], snapshotRuntime));
+      ({ scopedModels } = await resolveModelScopeWithDiagnostics([pattern.trim()], snapshotRuntime));
     } catch {
       // A malformed entry still belongs to the user's config; treat it as
       // matching nothing so it is preserved verbatim. (An ambiguous bare id
@@ -68,12 +69,69 @@ export async function resolvePatternMatches(
   return resolutions;
 }
 
+function identityIndex(models: readonly DeletedModel[]) {
+  const owners = new Map<string, Map<string, DeletedModel>>();
+  const providers = new Set<string>();
+  for (const model of models) {
+    const provider = model.provider.trim().toLowerCase();
+    const id = model.id.toLowerCase();
+    providers.add(provider);
+    const byProvider = owners.get(id) ?? new Map<string, DeletedModel>();
+    byProvider.set(provider, model);
+    owners.set(id, byProvider);
+  }
+
+  function exact(pattern: string) {
+    const text = pattern.toLowerCase();
+    // As in pi's splitProviderPrefix, trim only at the longest known
+    // provider boundary. Other slashes and spaces can be part of the id.
+    for (let slash = text.lastIndexOf("/"); slash > 0; slash = text.lastIndexOf("/", slash - 1)) {
+      const provider = text.slice(0, slash).trim();
+      if (!providers.has(provider)) continue;
+      const id = text.slice(slash + 1).trim();
+      if (owners.get(id)?.has(provider)) return { qualified: true as const };
+      break;
+    }
+    const bare = owners.get(text);
+    return bare && { qualified: false as const, models: [...bare.values()] };
+  }
+  return { exact, providers };
+}
+
 /**
- * Unlike prune, a save only retires patterns that lost their last match to
- * an explicit deletion. Test the old spelling against the removed identities
- * (before renames), and the new spelling against the surviving catalog. Even
- * signed-out models count as survivors. The SDK handles bare ids, globs and
- * pins; an invalid suffix that it tolerates with a warning is not a clean hit.
+ * Pi also tries `provider/id` as a bare id (even for globs). It trims
+ * whitespace at the provider boundary only for the qualified lookup, so a
+ * spaced separator can distinguish a signed-out owner from a nested id.
+ * Verify both states with pi rather than assuming any spelling is safe.
+ */
+async function resolveOwnerPattern(
+  owner: DeletedModel,
+  suffix: string,
+  available: readonly Model<Api>[],
+  catalog: readonly Model<Api>[],
+): Promise<PatternResolution> {
+  const ref = modelRef(owner);
+  const others = catalog.filter((model) => model.provider !== owner.provider);
+  const exact = (entry: PatternResolution) => entry.matched.length === 1
+    && entry.matched[0] === ref && (entry.pin ?? "") === suffix.slice(1);
+  for (const separator of ["/", "/ ", " /"]) {
+    const pattern = `${owner.provider}${separator}${owner.id}${suffix}`;
+    const [offline] = await resolvePatternMatches([pattern], others);
+    if (offline.matched.length) continue;
+    const [restored] = await resolvePatternMatches([pattern], catalog);
+    if (!exact(restored)) continue;
+    const [current] = await resolvePatternMatches([pattern], available);
+    if (!current.matched.length || exact(current)) return current;
+  }
+  throw new Error(`Cannot safely scope ${ref} in enabledModels`);
+}
+
+/**
+ * An explicit deletion is evidence about an identity, not an SDK search:
+ * `relay/fast:high` can still resolve after deletion, but now to `fast-v2`.
+ * Compare the old spelling with deletions and the renamed spelling with the
+ * entire catalog (including signed-out providers). Bare ids can have several
+ * owners. An actual id ending in `:high` takes precedence over a pin.
  */
 export async function removeDeletedModelPatterns(
   input: EnabledModelsInput,
@@ -82,24 +140,45 @@ export async function removeDeletedModelPatterns(
   catalog: readonly Model<Api>[],
 ): Promise<EnabledModelsInput> {
   if (!deleted.length) return input;
-  const removed = { getAvailable: async () => deleted } as ModelRuntime;
-  const remaining = { getAvailable: async () => catalog } as ModelRuntime;
+  const removed = identityIndex(deleted);
+  const surviving = identityIndex(catalog);
+  const availableRefs = new Set(input.availableRefs);
+  const available = catalog.filter((model) => availableRefs.has(modelRef(model)));
   const kept: PatternResolution[] = [];
   for (const [index, resolution] of input.resolutions.entries()) {
-    if (resolution.matched.length === 0) {
-      try {
-        const { scopedModels, diagnostics } = await resolveModelScopeWithDiagnostics([original[index].trim()], removed);
-        if (scopedModels.length && !diagnostics.some((d) => d.code === "invalid-thinking-level")) {
-          const survivors = await resolveModelScopeWithDiagnostics([resolution.pattern.trim()], remaining);
-          if (!survivors.scopedModels.length) continue;
+    const before = original[index].trim();
+    const after = resolution.pattern.trim();
+    const literal = removed.exact(before);
+    const oldBase = literal ? before : modelPatternBase(before);
+    const newBase = literal ? after : modelPatternBase(after);
+    const prior = literal ?? removed.exact(oldBase);
+    if (prior) {
+      const currentLiteral = surviving.exact(after);
+      const survivor = currentLiteral ?? surviving.exact(newBase);
+      if (!survivor || (prior.qualified && !survivor.qualified)) continue;
+      if (!survivor.qualified && survivor.models.some((model) => !resolution.matched.includes(modelRef(model)))) {
+        // The bare id can now resolve to a fuzzy substitute while its exact
+        // owners are offline. Keep their original slot and pin.
+        const suffix = currentLiteral ? "" : after.slice(newBase.length);
+        for (const owner of survivor.models) {
+          kept.push(await resolveOwnerPattern(owner, suffix, available, catalog));
         }
-      } catch {
-        // A pattern we cannot resolve safely still belongs to the user.
+        continue;
+      }
+    } else if (resolution.matched.length === 0 && /\/\*\*?$/.test(oldBase)) {
+      // Retire a whole-provider switch only when the provider itself is gone.
+      // Never infer deletion of a handwritten filter from an empty match set.
+      const provider = oldBase.slice(0, oldBase.lastIndexOf("/")).toLowerCase();
+      const nextProvider = newBase.slice(0, newBase.lastIndexOf("/")).toLowerCase();
+      if (removed.providers.has(provider) && !surviving.providers.has(nextProvider)) {
+        const [old] = await resolvePatternMatches([before], deleted);
+        const [current] = await resolvePatternMatches([after], catalog);
+        if (old.matched.length && !current.matched.length) continue;
       }
     }
     kept.push(resolution);
   }
-  if (kept.length === input.resolutions.length) return input;
+  if (kept.length === input.resolutions.length && kept.every((entry, i) => entry === input.resolutions[i])) return input;
   return { ...input, patterns: kept.length ? kept.map((entry) => entry.pattern) : undefined, resolutions: kept };
 }
 

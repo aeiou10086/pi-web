@@ -121,7 +121,10 @@ test("a deleted family's stored drafts go with it, only once the server deleted 
     await deleteSessionFamily(
       { root: session("main"), subagents: [session("side"), session("worker")] },
       async () => ({ ok }),
-      (id) => deleted.push(id),
+      (id, deletedIds) => {
+        assert.deepEqual(deletedIds, ok ? ["main", "side", "worker"] : []);
+        deleted.push(id);
+      },
     );
     const cleared = ids.filter((id) => getDraft(id) === null);
     ids.forEach(clearDraft);

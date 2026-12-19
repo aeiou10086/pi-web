@@ -1286,7 +1286,7 @@ function TextFileViewer({
   const fetchContent = useCallback((filePath: string, offset = 0) => {
     const requestId = ++contentRequestRef.current;
     return fetch(getFileApiUrl(filePath, "read", sourceSessionId, {
-      offset: offset || undefined, remote: isRemoteIoPath(filePath) ? 1 : undefined,
+      offset: offset || undefined,
     }))
       .then((r) => r.json())
       .then((d: FileData & { mtime?: string; error?: string }) => {

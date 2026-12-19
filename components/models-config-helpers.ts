@@ -96,18 +96,15 @@ export function duplicateModelDraft<T extends { id: string }>(model: T) {
   return { ...structuredClone(model), id: "" };
 }
 
-/** Model identity is scoped to a provider, regardless of API overrides. */
-export function findModelIdIssue(config: ModelsConfigDraft) {
-  for (const [providerName, provider] of Object.entries(config.providers ?? {})) {
-    const seen = new Set<string>();
-    for (const model of provider.models ?? []) {
-      const id = model.id?.trim();
-      if (!id) return { type: "missing" as const, providerName };
-      if (seen.has(id)) return { type: "duplicate" as const, providerName, id };
-      seen.add(id);
-    }
-  }
-  return null;
+export { findModelIdIssue } from "@/lib/model-ids";
+
+/** A pending scope repair needs the old identities, not credentials or headers. */
+export function scopeIdentities(config: ModelsConfigDraft): ModelsConfigDraft {
+  return {
+    providers: Object.fromEntries(Object.entries(config.providers ?? {}).map(([name, provider]) => [
+      name, { models: provider.models?.map(({ id }) => ({ id })) },
+    ])),
+  };
 }
 
 /** Snapshot of the model ids models.json holds, by provider and slot. */

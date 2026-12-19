@@ -146,17 +146,15 @@ function toEntries(resolutions: readonly PatternResolution[]): Entry[] {
   }));
 }
 
-function enabledRefs(entries: readonly Entry[]): string[] {
-  const seen = new Set<string>();
-  const refs: string[] = [];
+function firstMatches(entries: readonly Entry[]): Map<string, string | undefined> {
+  const matches = new Map<string, string | undefined>();
   for (const entry of entries) {
     for (const ref of entry.matched) {
-      if (seen.has(ref)) continue;
-      seen.add(ref);
-      refs.push(ref);
+      // The SDK adds a model once. An unpinned first hit wins too.
+      if (!matches.has(ref)) matches.set(ref, entry.pin);
     }
   }
-  return refs;
+  return matches;
 }
 
 function formatEntry(ref: string, pin?: string): string {
@@ -187,7 +185,7 @@ function refsOfProvider(availableRefs: readonly string[], provider: string): str
  */
 function materializeEntries(input: EnabledModelsInput): Entry[] {
   const entries = toEntries(input.resolutions);
-  if (enabledRefs(entries).length > 0) return entries;
+  if (firstMatches(entries).size > 0) return entries;
   for (const provider of providerOrder(input.availableRefs)) {
     const refs = refsOfProvider(input.availableRefs, provider);
     const glob = input.providerGlobs?.[provider];
@@ -259,7 +257,7 @@ function normalizeProviderGlobs(entries: Entry[], input: EnabledModelsInput): En
 function serialize(entries: readonly Entry[], input: EnabledModelsInput): string[] | undefined {
   const hasStale = entries.some((entry) => entry.matched.length === 0);
   const hasPins = entries.some((entry) => entry.pin);
-  const enabled = new Set(enabledRefs(entries));
+  const enabled = firstMatches(entries);
   const coversEverything = input.availableRefs.every((ref) => enabled.has(ref));
   // Drop the setting entirely once it stops narrowing anything, like the TUI —
   // but never when it would discard stale entries or a thinking pin.
@@ -275,19 +273,17 @@ function samePatterns(a: string[] | undefined, b: string[] | undefined): boolean
 /** Current selection derived from the configured patterns. */
 export function computeEnabledModelsState(input: EnabledModelsInput): EnabledModelsState {
   const entries = toEntries(input.resolutions);
-  const enabled = enabledRefs(entries);
+  const enabled = firstMatches(entries);
   const pins: Record<string, string> = {};
-  for (const entry of entries) {
-    if (!entry.pin) continue;
-    // The resolver keeps the first occurrence of a model, so its pin wins.
-    for (const ref of entry.matched) pins[ref] ??= entry.pin;
+  for (const [ref, pin] of enabled) {
+    if (pin) pins[ref] = pin;
   }
   // pi falls back to every available model when the patterns resolve to
   // nothing, so a fully stale list reads as "all enabled" here too.
-  const allEnabled = enabled.length === 0;
+  const allEnabled = enabled.size === 0;
   return {
     allEnabled,
-    enabled: allEnabled ? [...input.availableRefs] : enabled,
+    enabled: allEnabled ? [...input.availableRefs] : [...enabled.keys()],
     pins,
     stalePatterns: entries.filter((entry) => entry.matched.length === 0).map((entry) => entry.pattern),
   };
@@ -312,10 +308,9 @@ export function setModelsEnabled(
   let entries = materializeEntries(input);
 
   if (enabled) {
-    const current = new Set(enabledRefs(entries));
+    const current = firstMatches(entries);
     for (const ref of targets) {
       if (current.has(ref)) continue;
-      current.add(ref);
       entries.push({ pattern: ref, matched: [ref] });
     }
   } else {
@@ -331,12 +326,18 @@ export function setModelsEnabled(
         next.push({ pattern: formatEntry(ref, entry.pin), matched: [ref], ...(entry.pin ? { pin: entry.pin } : {}) });
       }
     }
-    if (enabledRefs(next).length === 0) return { ok: false, reason: "last-model" };
+    if (firstMatches(next).size === 0) return { ok: false, reason: "last-model" };
     entries = next;
   }
 
   const patterns = serialize(normalizeProviderGlobs(entries, input), input);
   return { ok: true, patterns, changed: !samePatterns(patterns, input.patterns) };
+}
+
+/** Strip a valid pin only after checking whether the entire spelling is a literal id. */
+export function modelPatternBase(pattern: string): string {
+  const colon = pattern.lastIndexOf(":");
+  return colon >= 0 && isThinkingLevel(pattern.slice(colon + 1)) ? pattern.slice(0, colon) : pattern;
 }
 
 export interface DeletedModel {
@@ -414,10 +415,13 @@ export function renameProviderPatterns(
  * An entry that still matches nothing inside its own provider is left alone —
  * it may be a bare model id that only looks like a prefix.
  */
-export function constrainProviderEntries(input: EnabledModelsInput): EnabledModelsEdit {
+export function constrainProviderEntries(
+  input: EnabledModelsInput,
+  fullyEnabled: ReadonlyMap<string, readonly string[]> = new Map(),
+): EnabledModelsEdit {
+  if (!input.patterns?.length) return { ok: true, patterns: input.patterns, changed: false };
   const providers = new Set(providerOrder(input.availableRefs));
   const next: Entry[] = [];
-  let cutBack = false;
   for (const entry of toEntries(input.resolutions)) {
     const slash = entry.pattern.indexOf("/");
     const prefix = slash > 0 ? entry.pattern.slice(0, slash) : "";
@@ -428,15 +432,26 @@ export function constrainProviderEntries(input: EnabledModelsInput): EnabledMode
       next.push(entry);
       continue;
     }
-    cutBack = true;
     for (const ref of inside) {
       next.push({ pattern: formatEntry(ref, entry.pin), matched: [ref], ...(entry.pin ? { pin: entry.pin } : {}) });
     }
   }
-  // Repair only. Whether the setting can be dropped altogether is for the
-  // operation that actually edits the selection to decide.
-  if (!cutBack) return { ok: true, patterns: input.patterns, changed: false };
-  const patterns = serialize(next, input);
+  // A full count alone isn't provider-wide intent: `relay/fast*` might
+  // just have covered yesterday's entire catalog. Only repair gaps (e.g.
+  // newly nested ids) for an explicit whole-provider switch. Never run
+  // toggle normalization here: it can flatten or discard unrelated globs.
+  const patterns = next.map((entry) => entry.pattern);
+  const bases = new Set(input.patterns.map((pattern) => modelPatternBase(pattern.trim()).toLowerCase()));
+  const covered = firstMatches(next);
+  for (const [provider, refs] of fullyEnabled) {
+    const id = provider.toLowerCase();
+    if (!bases.has(`${id}/*`) && !bases.has(`${id}/**`)) continue;
+    for (const ref of refs) {
+      if (covered.has(ref)) continue;
+      patterns.push(ref);
+      covered.set(ref, undefined);
+    }
+  }
   return { ok: true, patterns, changed: !samePatterns(patterns, input.patterns) };
 }
 

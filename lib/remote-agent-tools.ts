@@ -35,7 +35,7 @@ export async function liveRemoteTool(
 /**
  * An SDK allow-list alone is insufficient: if the SSH extension is absent the
  * same names resolve to local builtins. SDK customTools win even on a registry
- * rebuild; take only the schemas from pi, never a local execute function.
+ * rebuild; reuse pi's schemas and pre-validation normalization, never its local execute.
  * Resolve the live extension again per call (reload replaces its closures).
  */
 export function remoteToolOptions(
@@ -47,8 +47,8 @@ export function remoteToolOptions(
   const cwd = manager.getCwd();
   const schemas = [createReadToolDefinition(cwd), createBashToolDefinition(cwd), createEditToolDefinition(cwd), createWriteToolDefinition(cwd)];
   const tools = remoteToolNames(allowed);
-  const customTools = schemas.filter(({ name }) => tools.includes(name)).map(({ name, label, description, parameters }): ToolDefinition => ({
-    name, label, description, parameters,
+  const customTools = schemas.filter(({ name }) => tools.includes(name)).map(({ name, label, description, parameters, prepareArguments }): ToolDefinition => ({
+    name, label, description, parameters, prepareArguments,
     async execute(id, args, signal, onUpdate, ctx) {
       const { tool } = await liveRemoteTool(remote, manager, extensions().extensions, name, id, signal, ctx);
       return tool.execute(id, args, signal, onUpdate, ctx);

@@ -35,6 +35,7 @@ function runHandleSessionDeleted(capturedSelectedSession, active) {
     selectedSessionRef: { current: active },
     activeNewSessionDraftKeyRef: { current: null },
     invalidateWorkspaceRestore() {},
+    forgetLocalFileSources() {},
     clearTabOpenSession() {},
     setRefreshKey: () => { state.refreshBumped = true; },
     setNewSessionDraftId: (id) => { state.newSessionDraftId = id; },
@@ -57,7 +58,7 @@ test("an extension's session end leaves the session and closes only its panel", 
   const state = { deleted: [], closed: [] };
   const context = vm.createContext({
     useCallback: (callback) => callback,
-    handleSessionDeleted: (id) => state.deleted.push(id),
+    handleSessionDeleted: (id, deletedIds) => { assert.equal(deletedIds.length, 0); state.deleted.push(id); },
     handleCloseFileTab: (id) => state.closed.push(id),
   });
   vm.runInContext(stripTypeScriptTypes(`${source.slice(start, end)}

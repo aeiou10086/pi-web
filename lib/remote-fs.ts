@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { TEXT_PREVIEW_MAX_BYTES } from "./file-types";
 import { hasParentDirectorySegment } from "./path-security";
@@ -6,9 +6,11 @@ import { samePath } from "./paths";
 import { isRemoteStoragePath, remoteStorageRoot } from "./remote-storage";
 import {
   buildRemoteWorkspaceKey, parseSshCommand, quotePosixShellArg, readRemoteWorkspaceSidecar,
-  remoteAnchorDir, runRemoteCommand, sameSshIdentity, type ResolvedSshTarget,
+  remoteAnchorDir, runRemoteCommand, sameSshIdentity, type RemoteWorkspace, type ResolvedSshTarget,
 } from "./remote-workspace";
-import { listAllSessions } from "./session-reader";
+import { getSessionEntries, listAllSessions, readSessionHeader } from "./session-reader";
+import { remoteFromEntries, remoteSessionState } from "./remote-session";
+import type { SessionEntry, SessionInfo } from "./types";
 import { decodeTextPreviewChunk } from "./text-preview";
 
 export interface RemoteFsTarget {
@@ -22,13 +24,76 @@ export class RemoteIoError extends Error {
   }
 }
 
+// The latest route and the session's own descriptor must agree with its pin,
+// whether the SDK has written the first message yet or not.
+function checkedBinding(entries: readonly SessionEntry[], pin: RemoteWorkspace) {
+  const stored = remoteFromEntries(entries);
+  const state = remoteSessionState(entries)?.data as {
+    version?: unknown; connected?: unknown; routeRemoteTools?: unknown; command?: unknown; cwd?: unknown;
+  } | undefined;
+  if (!stored || stored.workspaceKey !== pin.workspaceKey || stored.cwd !== pin.cwd
+    || !sameSshIdentity(stored.command, pin.command)
+    || state?.version !== 1 || state.connected !== true || state.routeRemoteTools !== true
+    || !sameSshIdentity(state.command, stored.command)
+    || typeof state.cwd !== "string" || !state.cwd.startsWith("/") || state.cwd.includes("\0")) {
+    throw new RemoteIoError();
+  }
+  return stored;
+}
+
+async function catalogueSource(id: string): Promise<SessionInfo | undefined> {
+  if (!id.trim()) throw new RemoteIoError();
+  const byId = (s: SessionInfo) => s.id === id;
+  const matches = (await listAllSessions()).filter(byId);
+  if (matches.length > 1) throw new RemoteIoError();
+  if (matches.length === 1) return matches[0];
+
+  // The first flush can precede catalogue invalidation. Only a registered
+  // session with a file warrants a refresh. Once seen, require its disk row.
+  const file = globalThis.__piSessions?.get(id)?.sessionFile;
+  if (!file || !existsSync(file)) return undefined;
+  const refreshed = (await listAllSessions({ hydrate: true })).filter(byId);
+  if (refreshed.length !== 1 || !samePath(refreshed[0].path, file)) throw new RemoteIoError();
+  return refreshed[0];
+}
+
+// A catalogue row can inherit another session's descriptor. Always re-read
+// its own file; a failed disk check must never fall back to a live wrapper.
+function boundWorkspace(source: SessionInfo, anchor: string) {
+  if (!source.remoteWorkspace || !samePath(source.cwd, anchor)) throw new RemoteIoError();
+  const header = readSessionHeader(source.path);
+  if (header?.id !== source.id || !samePath(header.cwd, anchor)) throw new RemoteIoError();
+  return checkedBinding(getSessionEntries(source.path), source.remoteWorkspace);
+}
+
+// /name exposes a real id before the SDK creates its JSONL. Read the shared
+// RPC registry without initializing rpc-manager in the file routes. Check
+// liveness, ids and entries together, with no await between them.
+function transientWorkspace(id: string, anchor: string) {
+  const live = globalThis.__piSessions?.get(id);
+  if (!live?.isAlive() || live.sessionId !== id || !live.remote || !samePath(live.cwd, anchor)) throw new RemoteIoError();
+  const manager = live.inner.sessionManager;
+  const header = manager.getHeader();
+  const file = manager.getSessionFile();
+  // isPersisted() means persistence is enabled, not that a flush happened.
+  // Only the pinned SDK's explicit false distinguishes a new file from a
+  // deleted one (even a reopened file with no messages). Fail closed on drift.
+  if (manager.getSessionId() !== id || header?.type !== "session" || header.id !== id || !samePath(header.cwd, anchor)
+    || !file || !samePath(file, live.sessionFile) || Reflect.get(manager, "flushed") !== false
+    || lstatSync(file, { throwIfNoEntry: false })) throw new RemoteIoError();
+  return checkedBinding(manager.getEntries(), live.remote);
+}
+
 /** Only a genuinely local request returns null. The client supplies a virtual
  * path, never the SSH destination. A saved, server-derived anchor is its own
  * remote grant, NOT a local file root (even before the first session exists). */
 export async function resolveRemoteFile(localPath: string, sessionId?: string | null): Promise<RemoteFsTarget | null> {
-  const source = sessionId && (await listAllSessions()).find((s) => s.id === sessionId);
+  const source = sessionId == null ? undefined : await catalogueSource(sessionId);
   if (!isRemoteStoragePath(localPath)) {
-    if (source && (source.remoteWorkspace || isRemoteStoragePath(source.cwd))) throw new RemoteIoError();
+    if (sessionId != null && (!source || source.remoteWorkspace
+      || source.projectKey?.startsWith("remote:") || isRemoteStoragePath(source.cwd))) {
+      throw new RemoteIoError();
+    }
     return null;
   }
   if (hasParentDirectorySegment(localPath) || localPath.includes("\0")) throw new RemoteIoError();
@@ -39,20 +104,23 @@ export async function resolveRemoteFile(localPath: string, sessionId?: string | 
   // A workspace key does not encode the SSH identity file. A later picker
   // choice can replace the sidecar without changing the anchor. A request
   // naming an existing conversation must not silently adopt that change.
-  if (sessionId && (!source || !source.remoteWorkspace || !samePath(source.cwd, anchor))) throw new RemoteIoError();
   const descriptor = join(anchor, "remote-workspace.json");
   try {
     if (!lstatSync(root).isDirectory() || !lstatSync(anchor).isDirectory()) throw new RemoteIoError();
     const sidecar = lstatSync(descriptor, { throwIfNoEntry: false });
     if (sidecar && !sidecar.isFile()) throw new RemoteIoError();
-    // Legacy sessions predate the sidecar. Never ignore a corrupt sidecar.
+    // Only persisted legacy sessions can predate the sidecar.
+    if (sessionId != null && !source && !sidecar) throw new RemoteIoError();
+    const bound = sessionId == null ? undefined
+      : source ? boundWorkspace(source, anchor) : transientWorkspace(sessionId, anchor);
     const remote = sidecar ? readRemoteWorkspaceSidecar(anchor)
-      : (source && source.remoteWorkspace) || (await listAllSessions()).find((s) => s.remoteWorkspace && samePath(s.cwd, anchor))?.remoteWorkspace;
-    if (source && (!sameSshIdentity(source.remoteWorkspace?.command, remote?.command)
-      || source.remoteWorkspace?.workspaceKey !== remote?.workspaceKey)) throw new RemoteIoError();
+      : bound ?? (await listAllSessions()).find((s) => s.remoteWorkspace && samePath(s.cwd, anchor))?.remoteWorkspace;
+    if (bound && (!sameSshIdentity(bound.command, remote?.command)
+      || bound.workspaceKey !== remote?.workspaceKey || bound.cwd !== remote.cwd)) throw new RemoteIoError();
     if (!remote || !samePath(remoteAnchorDir(remote.workspaceKey), anchor)) throw new RemoteIoError();
     const target = parseSshCommand(remote.command);
-    if (!target || !remote.cwd.startsWith("/") || /[\\\0]/.test(remote.cwd)
+    if (!target || target.host.toLowerCase() !== remote.host.toLowerCase()
+      || !remote.cwd.startsWith("/") || /[\\\0]/.test(remote.cwd)
       || remote.cwd.split("/").some((p) => p === "." || p === "..")
       || buildRemoteWorkspaceKey(target.host, target.port, target.username, remote.cwd) !== remote.workspaceKey) {
       throw new RemoteIoError();

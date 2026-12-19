@@ -18,6 +18,7 @@ import { confirmedSshRestoreSeed, remoteSessionState, seedRemoteSession } from "
 import { remoteToolOptions } from "./remote-agent-tools";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { notifySessionComplete } from "./web-push";
+import { bindTaskCompletion } from "./task-completion";
 import { sendFeishuCompletionNotification } from "./feishu-outbound";
 import type {
   SessionEntry,
@@ -946,6 +947,7 @@ export async function startRpcSession(
       ...(skillsBinding?.loaderOptions.extensionFactories ?? []),
     ];
     const eventBus = createEventBus();
+    const taskCompletion = bindTaskCompletion(eventBus);
     const webPlugins = new WebPluginHost(eventBus);
     // Before any wrapper exists: an extension's footer reads the git branch as it is created.
     await prepareGitBranchSource();
@@ -1169,6 +1171,7 @@ export async function startRpcSession(
       rememberWebCards: !chatOnly && !subagentResources && !isSideChat,
       exactSystemPrompt,
       chatOnly,
+      taskCompletion,
       onAgentRunComplete: (completedSessionId, sessionName) => {
         void notifySessionComplete(completedSessionId, sessionName).catch((error) => {
           console.error("[pi-web] failed to send completion push:", error instanceof Error ? error.message : error);

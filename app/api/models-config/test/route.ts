@@ -8,6 +8,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { errorMessage } from "@/lib/errors";
 import { isRecord } from "@/lib/is-record";
+import { modelIdForRequest } from "@/lib/model-ids";
 
 export const dynamic = "force-dynamic";
 
@@ -40,7 +41,7 @@ export async function POST(req: Request) {
     if (!isRecord(body.provider)) return NextResponse.json({ ok: false, error: "provider is required" }, { status: 400 });
     if (!isRecord(body.model)) return NextResponse.json({ ok: false, error: "model is required" }, { status: 400 });
 
-    const modelId = typeof body.model.id === "string" ? body.model.id.trim() : "";
+    const modelId = modelIdForRequest(body.model.id);
     if (!modelId) return NextResponse.json({ ok: false, error: "Model ID is required" }, { status: 400 });
 
     tempDir = mkdtempSync(join(tmpdir(), "pi-web-model-test-"));

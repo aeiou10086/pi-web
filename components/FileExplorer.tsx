@@ -38,6 +38,7 @@ import { droppedItems } from "@/hooks/useDragDrop";
 import { useI18n } from "@/hooks/useI18n";
 import type { MessageKey, Translate } from "@/lib/i18n/types";
 import { errorMessage } from "@/lib/errors";
+import { getFileApiUrl } from "@/hooks/useFileWatch";
 import { isRemoteIoPath } from "@/lib/remote-io-path";
 import { buildAtMentionText } from "@/lib/file-fuzzy";
 import { createFolder, deleteFileEntry, FILE_ENTRY_DRAG_MIME, fileEntryDragData, moveFileEntry } from "@/lib/file-manage-client";
@@ -70,6 +71,7 @@ interface FileNode {
 
 interface Props {
   cwd: string;
+  sessionId?: string | null;
   onOpenFile: (filePath: string, fileName: string, options?: OpenFileOptions) => void;
   refreshKey?: number;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
@@ -237,10 +239,8 @@ async function responseError(res: Response, fallback: string): Promise<Error> {
   return new Error(message);
 }
 
-async function fetchEntries(dirPath: string, showHidden = false): Promise<FileNode[]> {
-  const encoded = encodeFilePathForApi(dirPath);
-  const remote = isRemoteIoPath(dirPath) ? "&remote=1" : "";
-  const res = await fetch(`/api/files/${encoded}?type=list${showHidden ? "&hidden=1" : ""}${remote}`);
+async function fetchEntries(dirPath: string, showHidden: boolean, sessionId?: string | null): Promise<FileNode[]> {
+  const res = await fetch(getFileApiUrl(dirPath, "list", sessionId, { hidden: showHidden ? 1 : undefined }));
   if (!res.ok) throw await responseError(res, "Failed to load files");
   const data = await res.json() as { entries?: FileEntry[] };
   return (data.entries ?? []).map((e) => ({
@@ -337,6 +337,7 @@ export function TreeNode({
   node,
   depth,
   cwd,
+  sessionId,
   onOpenFile,
   onAtMention,
   expandedPaths,
@@ -355,6 +356,7 @@ export function TreeNode({
   node: FileNode;
   depth: number;
   cwd: string;
+  sessionId?: string | null;
   onOpenFile: (filePath: string, fileName: string, options?: OpenFileOptions) => void;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
   expandedPaths: Set<string>;
@@ -407,7 +409,7 @@ export function TreeNode({
     setLoading(true);
     setLoadError(null);
     try {
-      const entries = await fetchEntries(node.fullPath, showHidden);
+      const entries = await fetchEntries(node.fullPath, showHidden, sessionId);
       setChildren(entries);
       setLoaded(true);
     } catch (error) {
@@ -415,7 +417,7 @@ export function TreeNode({
     } finally {
       setLoading(false);
     }
-  }, [loaded, node.fullPath, showHidden]);
+  }, [loaded, node.fullPath, showHidden, sessionId]);
 
   // The switch changes what every listing holds: reload an open directory now
   // and a collapsed one when it next opens.
@@ -451,10 +453,12 @@ export function TreeNode({
       const next = !open;
       onToggleExpanded(node.fullPath, next);
       if (next && !loaded && !pendingLinkTarget) loadChildren();
+    } else if (isRemoteIoPath(cwd)) {
+      onOpenFile(node.fullPath, node.name, { sourceSessionId: sessionId ?? null });
     } else {
       onOpenFile(node.fullPath, node.name);
     }
-  }, [node.isDir, node.fullPath, node.name, loaded, open, pendingLinkTarget, loadChildren, onOpenFile, onToggleExpanded]);
+  }, [cwd, sessionId, node.isDir, node.fullPath, node.name, loaded, open, pendingLinkTarget, loadChildren, onOpenFile, onToggleExpanded]);
 
   // A dragged row hovering a closed folder opens it after a moment.
   const dragging = manage?.draggingPath != null;
@@ -737,6 +741,7 @@ export function TreeNode({
               node={child}
               depth={depth + 1}
               cwd={cwd}
+              sessionId={sessionId}
               onOpenFile={onOpenFile}
               onAtMention={onAtMention}
               expandedPaths={expandedPaths}
@@ -1022,6 +1027,7 @@ function ChangesViewToggleIcon({ mode }: { mode: ChangesViewMode }) {
 
 export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileExplorer({
   cwd,
+  sessionId: selectedSessionId,
   onOpenFile,
   refreshKey,
   onAtMention,
@@ -1041,10 +1047,11 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const { t } = useI18n();
   const remote = isRemoteIoPath(cwd);
   const fileSearchOpen = searchRequested && !remote;
-  // A cwd change renders before the loading effect. Never mount or refresh
-  // the previous machine's nodes under the new cwd, even for that render.
-  const [listing, setListing] = useState<{ cwd: string; entries: FileNode[] } | null>(null);
-  const roots = listing?.cwd === cwd ? listing.entries : [];
+  // Two sessions can share the anchor but not the SSH identity. Unmount the
+  // old nodes immediately, before their replacements are requested.
+  const sessionId = remote ? selectedSessionId : undefined;
+  const [listing, setListing] = useState<{ cwd: string; sessionId?: string | null; entries: FileNode[] } | null>(null);
+  const roots = listing?.cwd === cwd && listing.sessionId === sessionId ? listing.entries : [];
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
@@ -1638,12 +1645,12 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     setLoading(cwdChanged);
     setError(null);
     let cancelled = false;
-    fetchEntries(cwd, showHidden)
-      .then((entries) => { if (!cancelled) setListing({ cwd, entries }); })
+    fetchEntries(cwd, showHidden, sessionId)
+      .then((entries) => { if (!cancelled) setListing({ cwd, sessionId, entries }); })
       .catch((e) => { if (!cancelled) setError(errorMessage(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [cwd, refreshKey, treeRefreshKey, showHidden]);
+  }, [cwd, sessionId, refreshKey, treeRefreshKey, showHidden]);
 
   // Files changed outside pi-web (an editor, a terminal) show up once the
   // window is back in front (#1144).
@@ -1897,6 +1904,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
                 node={node}
                 depth={0}
                 cwd={cwd}
+                sessionId={sessionId}
                 onOpenFile={onOpenFile}
                 onAtMention={onAtMention}
                 expandedPaths={expandedPaths}

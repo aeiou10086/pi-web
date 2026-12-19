@@ -3,7 +3,10 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createJiti } from "jiti";
 
-const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+import React from "react";
+import * as shim from "../hooks/__fixtures__/react-hook-shim.mjs";
+
+const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const {
   collectDeletedModels,
   collectModelRenames,
@@ -25,6 +28,7 @@ const {
   renameProviderEntry,
   savedModelIds,
   savedProviderNames,
+  scopeIdentities,
   serializeHeaderRows,
   setCompatBool,
   setCompatFlag,
@@ -35,12 +39,188 @@ const {
   updateHeaderRow,
 } = await jiti.import("./models-config-helpers.ts");
 
-test("the models.json draft is measured against the file as loaded and as saved", async () => {
-  const source = await readFile(new URL("./ModelsConfig.tsx", import.meta.url), "utf8");
-  assert.match(source, /setConfig\(normalized\);\s*setSavedConfig\(normalized\);/);
-  assert.match(source, /await enabledModels\.resync\(renames, modelRenames, deletedModels\);\s*setSavedOk\(true\);\s*setSavedConfig\(draft\);/);
-  assert.match(source, /return !sameModelsConfigDraft\(config, savedConfig\);/);
-  assert.match(source, /onDirtyChange\?\.\(dirty\)/);
+const step = () => new Promise((resolve) => setImmediate(resolve));
+
+async function renderEditor(t, { ids = ["fast", "slow"], writeFile, writeScope, view = () => ({ scope: "global", providers: [] }) } = {}) {
+  for (const key of ["useState", "useRef", "useCallback", "useMemo", "useEffect"]) t.mock.method(React, key, shim[key]);
+  t.mock.method(React, "useContext", () => ({ t: (key) => key, closeDetail() {}, openDetail() {} }));
+  const { ModelsConfig } = await jiti.import("./ModelsConfig.tsx");
+  const { MODEL_SCOPE_CHANGED } = await jiti.import("@/lib/enabled-models");
+  const savedWindow = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = savedWindow; });
+  let notifications = 0;
+  window.addEventListener(MODEL_SCOPE_CHANGED, () => { notifications++; });
+  const configWrites = [];
+  const scopeWrites = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url === "/api/auth/providers") return Response.json({});
+    if (url === "/api/models-config") {
+      if (!init) return Response.json(draft(ids));
+      configWrites.push(JSON.parse(init.body));
+      return writeFile?.(configWrites.length) ?? Response.json({ success: true });
+    }
+    assert.equal(url, "/api/models/enabled");
+    if (init.body) {
+      scopeWrites.push(JSON.parse(init.body));
+      const response = writeScope?.(scopeWrites.length);
+      if (response) return response;
+    }
+    return Response.json(view(scopeWrites.length));
+  });
+  let dirty;
+  const hook = shim.renderHook(ModelsConfig, { embedded: true, onDirtyChange: (value) => { dirty = value; } });
+  t.after(() => hook.unmount());
+  await step();
+  hook.flush();
+  function find(element, name, match) {
+    if (!element || typeof element !== "object") return;
+    if (element.type?.name === name && (!match || match(element.props))) return element.props;
+    for (const child of React.Children.toArray(element.props?.children)) {
+      const props = find(child, name, match);
+      if (props) return props;
+    }
+  }
+  return {
+    configWrites, scopeWrites, flush: hook.flush,
+    get dirty() { return dirty; },
+    get notifications() { return notifications; },
+    get provider() { return find(hook.result, "ProviderDetail"); },
+    get scope() { return find(hook.result, "EnabledModelsBanner").controller; },
+    get save() { return find(hook.result, "ConfigButton", (props) => props.variant === "primary"); },
+    get status() { return find(hook.result, "ConfigFooter").status; },
+    firstModel() {
+      find(hook.result, "ConfigSidebarItem", (props) => props.className === "models-sidebar-indented-item").onClick({});
+      hook.flush();
+      return find(hook.result, "ModelDetail");
+    },
+  };
+}
+
+const scopeFailure = () => Response.json({ error: "scope write failed" }, { status: 500 });
+
+test("file failure keeps the draft; partial failure guards closing and retries only the outstanding PUT", async (t) => {
+  const editor = await renderEditor(t, {
+    writeFile: (n) => n === 1 ? Response.json({ error: "file write failed" }, { status: 409 }) : undefined,
+    writeScope: (n) => n === 1 ? scopeFailure() : undefined,
+  });
+  editor.provider.onChange({ models: [{ id: " new-id " }, { id: "slow" }] });
+  editor.flush();
+  assert.equal(editor.dirty, true);
+  await editor.save.onClick();
+  editor.flush();
+  assert.deepEqual(editor.configWrites[0], draft(["new-id", "slow"]));
+  assert.equal(editor.dirty, true);
+  assert.equal(editor.status.props.children, "file write failed");
+  assert.equal(editor.scopeWrites.length, 0);
+  assert.equal(editor.notifications, 0);
+  await editor.save.onClick();
+  editor.flush();
+  assert.equal(editor.dirty, true, "closing would discard the outstanding repair");
+  assert.equal(editor.provider.provider.models[0].id, "new-id");
+  assert.match(editor.status.props.children, /models\.json.*i18n.saved.*enabledModels.*scope write failed/);
+  assert.equal(editor.save.className, undefined);
+  assert.equal(editor.save.disabled, false);
+  assert.equal(editor.notifications, 1);
+  await editor.save.onClick();
+  editor.flush();
+  assert.equal(editor.configWrites.length, 2, "one refused PUT and one committed PUT");
+  assert.deepEqual(editor.scopeWrites.map((body) => body.modelRenames), Array(2).fill([{ from: "stepfun/fast", to: "stepfun/new-id" }]));
+  assert.equal(editor.save.className, "is-success");
+  assert.equal(editor.dirty, false);
+});
+
+test("neither PUT allows edits, even from callbacks captured before Save; later deletion is not a rename", async (t) => {
+  const file = Promise.withResolvers();
+  const scope = Promise.withResolvers();
+  const ids = ["fast", "fast-v2", "slow"];
+  const editor = await renderEditor(t, {
+    ids, writeFile: (n) => n === 1 ? file.promise : undefined,
+    writeScope: (n) => n === 1 ? scope.promise : undefined,
+  });
+  const provider = editor.provider;
+  const row = editor.firstModel();
+  const submit = editor.save.onClick;
+  const saving = submit();
+  const attemptEdits = () => {
+    row.onDelete();
+    row.onDuplicate();
+    row.onChange({ id: "wrong" });
+    provider.onAddModels([{ id: "extra" }]);
+    provider.onEditingNameChange("wrong");
+    provider.onRename("other");
+    provider.onDelete();
+    provider.enabledModels.setProvider("stepfun", true);
+    editor.flush();
+    assert.equal(editor.save.disabled, true);
+    assert.equal(editor.dirty, true);
+  };
+  attemptEdits();
+  await submit();
+  file.resolve(Response.json({ success: true }));
+  await step();
+  attemptEdits();
+  assert.equal(editor.configWrites.length, 1);
+  assert.equal(editor.scopeWrites.length, 1);
+  scope.resolve(Response.json({ scope: "global", providers: [] }));
+  await saving;
+  editor.flush();
+  assert.equal(editor.dirty, false);
+  assert.deepEqual(editor.firstModel().provider.models.map((m) => m.id), ids);
+  editor.firstModel().onDelete();
+  editor.flush();
+  assert.equal(editor.save.disabled, false, "a new edit cancels the saved indicator");
+  await editor.save.onClick();
+  editor.flush();
+  assert.deepEqual(editor.configWrites[1], draft(["fast-v2", "slow"]));
+  assert.deepEqual(editor.scopeWrites[1].deletedModels, [{ provider: "stepfun", id: "fast" }]);
+  assert.deepEqual(editor.scopeWrites[1].modelRenames, []);
+  assert.deepEqual(editor.scopeWrites[1].renames, []);
+});
+
+test("edits after a failed repair are relative to the original scope, not the fuzzy refreshed view", async (t) => {
+  const editor = await renderEditor(t, {
+    ids: ["fast", "fast-v2", "slow"],
+    writeScope: (n) => n <= 2 ? scopeFailure() : undefined,
+    view: (n) => ({ scope: "global", providers: [{ id: "stepfun", models: n ? [{}, {}] : [{}, {}, {}], enabledCount: 2 }] }),
+  });
+  editor.firstModel().onDelete();
+  editor.flush();
+  await editor.save.onClick();
+  editor.flush();
+  await step();
+  editor.flush();
+  assert.equal(editor.scope.repairPending, true);
+  editor.provider.onRename("new-provider");
+  editor.flush();
+  await editor.save.onClick();
+  editor.flush();
+  assert.equal(editor.dirty, true);
+  await editor.save.onClick();
+  editor.flush();
+  assert.equal(editor.configWrites.length, 2);
+  assert.deepEqual(editor.scopeWrites[1], {
+    op: "resync", renames: [{ from: "stepfun", to: "new-provider" }], modelRenames: [],
+    deletedModels: [{ provider: "stepfun", id: "fast" }], fullyEnabled: [],
+  });
+  assert.deepEqual(editor.scopeWrites[2], editor.scopeWrites[1]);
+  assert.equal(editor.dirty, false);
+});
+
+test("a copied model blocks Save until its id is complete and unique", async (t) => {
+  const editor = await renderEditor(t);
+  editor.firstModel().onDuplicate();
+  editor.flush();
+  assert.equal(editor.save.disabled, true);
+  await editor.save.onClick();
+  assert.equal(editor.configWrites.length, 0);
+  assert.equal(editor.scopeWrites.length, 0);
+});
+
+test("scope snapshots keep only identities", () => {
+  assert.deepEqual(scopeIdentities({ providers: { stepfun: {
+    apiKey: "fixture", headers: { example: "fixture" }, models: [{ id: "fast", headers: { custom: "fixture" } }],
+  } } }), draft(["fast"]));
 });
 
 test("Save refuses sampling params pi would refuse before writing models.json (#2007)", async () => {
@@ -148,8 +328,6 @@ test("model details offer a copy action that selects a new unsaved model", async
   assert.match(source, /const model = sourceModel \? duplicateModelDraft\(sourceModel\)/);
   assert.match(source, /setSelection\(\{ type: "model", providerName, index \}\)/);
   assert.match(source, /autoFocus=\{!model.id\}/);
-  assert.match(source, /if \(loadError \|\| modelIdError\) return;/);
-  assert.match(source, /disabled=\{saving \|\| savedOk \|\| enabledModels.pending !== null \|\| loadError !== null \|\| modelIdError !== null\}/);
 });
 
 test("copying a model preserves all settings without sharing nested objects", () => {

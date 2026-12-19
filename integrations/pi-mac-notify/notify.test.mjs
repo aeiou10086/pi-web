@@ -5,12 +5,13 @@ import * as web from './web/notify.js';
 import * as terminal from './terminal/pi-terminal-notify-0842-r2.ts';
 
 // Exercise the actual sender argument builders, but never launch a process.
-function fixture(rpc, mode, role) {
+function fixture(rpc, mode, role, events) {
   const calls = [];
   const handlers = new Map();
   const controller = new AbortController();
   const session = { name: 'old', managerName: '', id: '12345678-abcd' };
   const pi = {
+    events,
     on: (name, fn) => handlers.set(name, fn), registerCommand() {},
     getSessionName: () => session.name,
   };
@@ -157,9 +158,9 @@ test('Web: omitted empty error → fresh loop → notify once at final settlemen
   assert.match(web.NOTIFICATION_SCRIPT, /display notification "任务已完成"/);
 });
 
-test('Web: only delivered RPC steers can update the same task during backoff', async () => {
+test('Web: only delivered RPC queue inputs can update the same task during backoff', async () => {
   for (const [behavior, users, expected] of [
-    ['steer', 1, 1], ['steer', 0, 0], ['steer', 2, 0], ['followUp', 1, 0], [undefined, 1, 0],
+    ['steer', 1, 1], ['steer', 0, 0], ['steer', 2, 0], ['followUp', 1, 1], ['followUp', 0, 0], ['followUp', 2, 0], [undefined, 1, 0],
   ]) {
     const { loop, emit, calls } = retryFixture();
     loop(error);
@@ -245,5 +246,62 @@ test('Web: a non-plain steer must also be delivered before announcing completion
       await emit('agent_settled', { aborted: false });
       assert.equal(calls.length, users);
     }
+  }
+});
+
+test('Web: one top-level idle acknowledgement, not an SDK settlement or a stale event, releases a notice', async () => {
+  const events = new EventEmitter();
+  events.on('pi-web/v1/task-idle-probe', ack => ack());
+  const { start, end, emit, session, calls } = fixture(true, 'tui', 'prod', events);
+  const idle = (sessionId = session.id) => events.emit('pi-web/v1/task-idle', { sessionId });
+  start(); end(); idle();
+  await emit('agent_settled', { aborted: false });
+  idle('unrelated');
+  assert.equal(calls.length, 0);
+  idle(); idle();
+  assert.equal(calls.length, 1);
+  start(); end(); await emit('agent_settled', { aborted: false });
+  emit('session_shutdown'); idle();
+  assert.equal(calls.length, 1);
+});
+
+test('Web: an unstarted preflight does not poison the next RPC input, and a child cannot notify independently', async () => {
+  for (const customType of [undefined, 'pi-web:subagent', 'pi-web:side']) {
+    const { start, end, emit, ctx, calls } = fixture(true, 'tui', 'prod');
+    ctx.sessionManager.getEntries = () => [{ type: 'custom', customType }];
+    emit('session_start');
+    emit('input', { source: 'rpc', text: 'handled upstream' });
+    start(); end(); await emit('agent_settled', { aborted: false });
+    assert.equal(calls.length, customType ? 0 : 1);
+  }
+});
+
+test('Web: a later complete tool batch can recover, not a sibling, missing result or final error', async () => {
+  for (const scenario of ['later', 'same batch', 'missing', 'final error', 'abort', 'long']) {
+    const { append, emit, loop, calls } = retryFixture();
+    const all = [];
+    function batch(results) {
+      const message = { role: 'assistant', stopReason: 'toolUse', content: results.map((_, i) => ({ type: 'toolCall', id: `call-${i}` })) };
+      append(message);
+      const toolResults = [];
+      for (const [i, isError] of results.entries()) {
+        const toolCallId = `call-${i}`;
+        emit('tool_execution_start', { toolCallId });
+        if (isError === null) continue;
+        const result = { role: 'toolResult', toolCallId, isError };
+        emit('tool_execution_end', { toolCallId, isError });
+        append(result);
+        toolResults.push(result);
+      }
+      emit('turn_end', { message, outcome: 'completed', messageEntryId: `tool-${all.length}`, toolResults });
+      all.push(message);
+    }
+    batch(scenario === 'same batch' ? [true, false] : [scenario === 'missing' ? null : true]);
+    if (scenario !== 'same batch') batch([false]);
+    if (scenario === 'long') for (let i = 0; i < 300; i++) batch([false]);
+    loop(scenario === 'final error' ? error : answer);
+    emit('agent_before_settle', completed);
+    await emit('agent_settled', { aborted: scenario === 'abort' });
+    assert.equal(calls.length, ['later', 'long'].includes(scenario) ? 1 : 0, scenario);
   }
 });

@@ -53,6 +53,20 @@ test("a commented models.json loads with its providers", async () => {
   assert.deepEqual(await response.json(), { providers: { acme: { models: [{ id: "a" }] } } });
 });
 
+test("Save uses the ID sent by Test and refuses trimmed collisions or unfinished rows before writing", async () => {
+  const config = { providers: { relay: { api: "openai-completions", baseUrl: "https://synthetic.invalid/v1",
+    models: [{ id: "  nested/fast model:7b \t", name: " Keep " }] } } };
+  assert.equal((await PUT(put(config))).status, 200);
+  const saved = await (await GET()).json();
+  assert.deepEqual(saved.providers.relay.models, [{ id: "nested/fast model:7b", name: " Keep " }]);
+  for (const id of ["nested/fast model:7b", "  "]) {
+    const duplicate = structuredClone(config);
+    duplicate.providers.relay.models.push({ id });
+    assert.equal((await PUT(put(duplicate))).status, 400);
+    assert.deepEqual(await (await GET()).json(), saved);
+  }
+});
+
 test("invalid context overrides are rejected without changing the saved configuration", async () => {
   const config = { providers: { "openai-codex": { modelOverrides: { "gpt-6-astra": { contextWindow: 500000 } } } } };
   await writeFile(modelsPath, JSON.stringify(config));

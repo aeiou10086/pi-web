@@ -131,6 +131,26 @@ const PARENT_IDLE_POLL_MS = 200;
 const CLOSED_BEFORE_RUN = "Subagent session was closed before its run started. Start a new subagent instead.";
 
 const TURN_LIMIT_INSTRUCTION = "You have reached your turn limit. Wrap up immediately and provide your final answer now.";
+/** A length stop is not proof the task finished. Continue the same run on a
+ * bounded budget; a long answer or its reasoning can exhaust the output limit
+ * several times without producing the report or the next action. */
+const LENGTH_CONTINUATION_LIMIT = 8;
+const LENGTH_CONTINUATION_INSTRUCTION = "Your previous response reached the output token limit and was cut off. Continue the same task from the exact point where it stopped. Do not repeat completed tool calls or restart finished work. If the limit interrupted your reasoning, stop expanding analysis and take the next concrete action or give the final answer now. For a long report, write it to a file in smaller parts and finish with a concise summary.";
+const LENGTH_CONTINUATION_ERROR = `Subagent hit the model output limit again after ${LENGTH_CONTINUATION_LIMIT} automatic continuations. Any partial result is preserved; resume the subagent to continue the task.`;
+
+function lastAssistantHitOutputLimit(
+  sessionManager: { getEntries?: () => unknown },
+  from: number,
+): boolean {
+  const entries = sessionManager.getEntries?.();
+  if (!Array.isArray(entries)) return false;
+  for (let i = entries.length - 1; i >= from; i -= 1) {
+    const entry = entries[i] as { type?: unknown; message?: { role?: unknown; stopReason?: unknown } };
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    return entry.message.stopReason === "length";
+  }
+  return false;
+}
 
 /**
  * How the last model request ended when `prompt()` resolved anyway: pi records a provider
@@ -677,16 +697,31 @@ export function createSubagentController(
       let result: SubagentRunInfo;
       // A resumed child's earlier runs are on the same branch; only this run's answers are its result.
       const runStart = manager.getEntries().length;
+      let outputLimitExhausted = false;
       try {
         if (session && !session.isAlive()) throw new Error(CLOSED_BEFORE_RUN);
         await prepareChildMcp(session, stored);
-        await inner.prompt(task, { source: "rpc" });
-        const continuation = session?.waitForCompactionContinuation?.();
-        if (continuation) await continuation;
+        const promptAndWait = async (text: string): Promise<void> => {
+          await inner.prompt(text, { source: "rpc" });
+          const continuation = session?.waitForCompactionContinuation?.();
+          if (continuation) await continuation;
+        };
+        await promptAndWait(task);
+        let continuations = 0;
+        while (!stored.abortRequested && !signal?.aborted && !limiter?.error()
+          && lastAssistantHitOutputLimit(manager, runStart)) {
+          if (continuations >= LENGTH_CONTINUATION_LIMIT) {
+            outputLimitExhausted = true;
+            break;
+          }
+          continuations += 1;
+          await promptAndWait(LENGTH_CONTINUATION_INSTRUCTION);
+        }
         const text = runResultText(manager, runStart);
         const stop = stored.abortRequested ? undefined : lastAssistantStop(manager);
         const aborted = stored.abortRequested || stop?.aborted === true;
-        const errorMessage = aborted ? undefined : stop?.error ?? limiter?.error();
+        const errorMessage = aborted ? undefined : stop?.error ?? limiter?.error()
+          ?? (outputLimitExhausted ? LENGTH_CONTINUATION_ERROR : undefined);
         result = {
           ...initialRun,
           status: aborted ? "aborted" : errorMessage ? "failed" : "completed",

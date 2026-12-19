@@ -215,7 +215,7 @@ async function restore(page, base, mode) {
 
 async function run(base, home) {
   const browser = await chromium.launch({
-    channel: "msedge", headless: true,
+    headless: true,
     env: { PATH: process.env.PATH, HOME: home, TMPDIR: home },
     args: ["--disable-background-networking", "--no-first-run"],
   });

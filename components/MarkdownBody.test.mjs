@@ -27,6 +27,13 @@ function renderMarkdown(markdown, props = {}) {
   );
 }
 
+test("SSH transcript media never reads the host or anchor without a binding", () => {
+  const html = renderMarkdown("![local](/tmp/image.png) ![relative](a.wav) ![external](https://example.com/a.png)",
+    { cwd: "/agent/remote-workspaces/0123456789abcdef" });
+  assert.doesNotMatch(html, /\/api\/files\/|src="\/tmp|src="a.wav/);
+  assert.match(html, /src="https:\/\/example.com\/a.png"/);
+});
+
 test("a document reader keeps local links in the page without an href", () => {
   const local = renderMarkdown("[relative](references/setup.md#config) [anchor](#config) [outside](../outside.md) [absolute](/etc/test.md) [attachment](image.png)", { onOpenFile: undefined, onNavigateLink() {} });
   assert.equal((local.match(/<a role="link" tabindex="0">/g) ?? []).length, 5);

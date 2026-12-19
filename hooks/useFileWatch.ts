@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isRemoteIoPath } from "@/lib/remote-io-path";
 import { encodeFilePathForApi } from "@/lib/file-paths";
 import { FILE_WATCH_HEARTBEAT_MS, fileVersion, fileVersionChanged } from "@/lib/file-version";
 import { reserveStream } from "@/lib/stream-budget";
@@ -10,13 +11,14 @@ import { pageId, trackEventSource } from "@/lib/page-debug";
 
 export function getFileApiUrl(
   filePath: string,
-  type: "read" | "download" | "meta" | "preview" | "watch",
+  type: "list" | "read" | "download" | "meta" | "preview" | "watch",
   sourceSessionId?: string | null,
   params: Record<string, string | number | undefined> = {},
 ): string {
   const encoded = encodeFilePathForApi(filePath);
   const searchParams = new URLSearchParams({ type });
-  if (sourceSessionId) searchParams.set("sessionId", sourceSessionId);
+  if (sourceSessionId != null) searchParams.set("sessionId", sourceSessionId);
+  if (isRemoteIoPath(filePath)) searchParams.set("remote", "1");
   // A watch is a stream: the page that holds it, for the Debug panel's connected pages.
   if (type === "watch") searchParams.set("holder", pageId());
   for (const [key, value] of Object.entries(params)) {

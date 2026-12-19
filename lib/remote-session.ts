@@ -107,7 +107,14 @@ export function seedRemoteSession(
   const state = remoteSessionState(entries);
   const remote = stored ?? (requested ? checkedRemote(requested) : remoteForAnchor(cwd));
   if (!remote) {
-    if (state) return invalid();
+    // A local conversation may use pi-ssh-remote temporarily. Its explicit
+    // disconnect writes exactly this marker. The extension restores from
+    // getBranch(), so a disconnect on another branch is not sufficient.
+    if (state) {
+      const data = state.data as { version?: unknown; connected?: unknown } | null;
+      if (data?.version !== 1 || data.connected !== false || Object.keys(data).length !== 2
+        || remoteSessionState(manager.getBranch()) !== state) return invalid();
+    }
     return undefined;
   }
   if (remoteAnchorDir(remote.workspaceKey) !== normalize(cwd)

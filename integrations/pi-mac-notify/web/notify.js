@@ -15,12 +15,14 @@ function sessionTitle(pi, ctx, event) {
       return Array.from(clean).slice(0, limit).join('').trim();
     } catch { return ''; }
   }
-  // An own host field is authoritative, even when the name was cleared.
-  // Never revive a stale SDK name in that case. Older hosts read live metadata.
-  const name = event && Object.prototype.hasOwnProperty.call(event, 'sessionName')
-    ? label(() => event.sessionName, 48)
-    : label(() => pi.getSessionName?.(), 48) ||
-      label(() => ctx.sessionManager?.getSessionName?.(), 48);
+  // The host's bounded sidebar title also covers an unnamed session's first
+  // user message. A present-but-empty field must not revive an older title.
+  const name = event && Object.prototype.hasOwnProperty.call(event, 'displayTitle')
+    ? label(() => event.displayTitle, 48)
+    : event && Object.prototype.hasOwnProperty.call(event, 'sessionName')
+      ? label(() => event.sessionName, 48)
+      : label(() => pi.getSessionName?.(), 48) ||
+        label(() => ctx.sessionManager?.getSessionName?.(), 48);
   const suffix = name || label(() => ctx.sessionManager?.getSessionId?.(), 8);
   return suffix ? `Pi Web · ${suffix}` : 'Pi Web';
 }

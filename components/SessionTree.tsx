@@ -35,7 +35,7 @@ import type { SessionInfo } from "@/lib/types";
 import { isPlainActivation, sessionDeepLink } from "@/lib/session-links";
 import { SESSION_DRAG_MIME, sessionDragData } from "@/lib/session-drag";
 import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
-import { skillExpansionToCommand } from "@/lib/slash-display";
+import { sessionRowTitle } from "@/lib/session-row-title";
 import { useGroupDrag, type GroupDragHandlers } from "@/hooks/useGroupDrag";
 import { useI18n } from "@/hooks/useI18n";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
@@ -63,6 +63,8 @@ import {
  * what is open, what is being renamed, where a group goes) comes in through
  * props, so a row scrolled out of view loses no state.
  */
+
+export { sessionRowTitle } from "@/lib/session-row-title";
 
 type SessionRow = Extract<SidebarRow, { kind: "session" }>;
 
@@ -164,17 +166,6 @@ const OVERSCAN_PX = 240;
 /** How often relative times ("5m") move on while nothing else re-renders. */
 const CLOCK_TICK_MS = 60_000;
 const DELETE_TITLE_MAX = 22;
-
-/**
- * A session's display title: its stored name, else its first message (an
- * SDK-expanded <skill> block collapsed back to the /skill:name command the
- * user typed, as MessageView shows it), else its id.
- */
-export function sessionRowTitle(session: SessionInfo): string {
-  const displayFirstMessage = skillExpansionToCommand(session.firstMessage) ?? session.firstMessage;
-  // 50 code points: a cut through an emoji would end the title with half of it.
-  return session.name || Array.from(displayFirstMessage).slice(0, 50).join("") || session.id.slice(0, 12);
-}
 
 function isImeKey(event: ReactKeyboardEvent): boolean {
   return event.nativeEvent.isComposing || event.keyCode === 229;

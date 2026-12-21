@@ -51,6 +51,7 @@ import { collectLiveAssistantNotices, readNoticeSettings, shownNotices, withSess
 import { readSessionToolSelection } from "./session-tool-selection";
 import { ExtensionUiHost } from "./extension-ui-host";
 import { recordSessionClosed } from "./rpc-session-lifecycle";
+import { taskCompletionTitle } from "./task-completion-title";
 
 // AgentSessionWrapper: one pi AgentSession as pi-web runs it (commands, events,
 // extension UI, idle shutdown). lib/rpc-manager.ts keeps the registry of live
@@ -998,7 +999,8 @@ export class AgentSessionWrapper {
     // after the last one is the end of the task (#1434).
     if (hasUnsettledSubagentRun(this.sessionId)) return;
     try {
-      this.taskCompletion?.idle(this.sessionId, this.inner.sessionManager.getSessionName());
+      const manager = this.inner.sessionManager;
+      this.taskCompletion?.idle(this.sessionId, manager.getSessionName(), taskCompletionTitle(manager));
     } catch { /* other channels remain independent */ }
     try {
       this.onAgentRunComplete?.(this.sessionId, this.inner.sessionManager.getSessionName());

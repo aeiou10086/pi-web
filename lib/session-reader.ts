@@ -191,7 +191,9 @@ export function mergeSessionLists(
 const CATALOG_FIRST_MESSAGE_MAX = 500;
 
 export function catalogFirstMessage(text: string): string {
-  const display = skillExpansionToCommand(text) ?? sessionReferencesAsMentions(text);
+  // A skill's arguments may themselves contain expanded #session references.
+  // Collapse both layers before the bounded row title reaches a list or notice.
+  const display = sessionReferencesAsMentions(skillExpansionToCommand(text) ?? text);
   if (display.length <= CATALOG_FIRST_MESSAGE_MAX) return display;
   const last = display.charCodeAt(CATALOG_FIRST_MESSAGE_MAX - 1);
   return display.slice(0, last >= 0xd800 && last <= 0xdbff ? CATALOG_FIRST_MESSAGE_MAX - 1 : CATALOG_FIRST_MESSAGE_MAX);

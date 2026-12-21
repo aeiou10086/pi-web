@@ -33,8 +33,9 @@ function fixture(rpc, mode, role, events) {
     },
     execute(file, args, opts, done) { calls.push([file, args, opts]); done(null); },
   };
-  if (rpc) web.createWebNotifier(pi, { role, send: web.createNativeSender(fake) });
-  else terminal.install(pi, { platform: 'darwin', send: terminal.createNativeSender(fake) });
+  const notifier = rpc
+    ? web.createWebNotifier(pi, { role, send: web.createNativeSender(fake) })
+    : terminal.install(pi, { platform: 'darwin', send: terminal.createNativeSender(fake) });
   const emit = (name, event = {}) => handlers.get(name)?.(event, ctx);
   emit('session_start');
   function start() {
@@ -48,7 +49,7 @@ function fixture(rpc, mode, role, events) {
     emit('agent_end', { messages: [message] });
     emit('agent_before_settle', { outcome: 'completed', continue: false, context: { pendingMessages: [] } });
   }
-  return { session, pi, start, end, emit, calls, controller, ctx };
+  return { session, pi, start, end, emit, calls, controller, ctx, notifier };
 }
 
 for (const rpc of [true, false]) {
@@ -175,6 +176,54 @@ test('Web hosted: names set or changed after settlement are read live on legacy 
       assert.equal(f.calls.length, 1);
       assert.deepEqual(f.calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, 'Pi Web · 最终会话名称']);
     }
+  }
+});
+
+test('Web hosted: sidebar display titles identify unnamed sessions without reviving old names', async () => {
+  for (const [displayTitle, expected] of [
+    ['准备职业面试', '准备职业面试'],
+    ['/skill:review diff', '/skill:review diff'],
+    ['中文🌙'.repeat(20), '中文🌙'.repeat(16)],
+    [` \n中文 "O'Reilly"\0\u202e 标题 `, `中文 "O'Reilly" 标题`],
+    [undefined, '12345678'], ['', '12345678'],
+  ]) {
+    const f = hostedFixture();
+    f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+    let reads = 0;
+    f.pi.getSessionName = f.ctx.sessionManager.getSessionName = () => { reads++; return '不应复用旧名'; };
+    f.ctx.sessionManager.getEntries = () => { throw Error('plugin must not read transcript'); };
+    const event = { sessionId: f.session.id, sessionName: '旧名', displayTitle };
+    f.idle(event); f.idle(event);
+    assert.equal(reads, 0);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, `Pi Web · ${expected}`]);
+  }
+});
+
+test('Web hosted: only a matching own displayTitle is authoritative', async () => {
+  const f = hostedFixture();
+  f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+  let reads = 0;
+  f.idle({ sessionId: 'other-session', get displayTitle() { reads++; throw Error('wrong session'); } });
+  assert.equal(reads, 0);
+  assert.equal(f.calls.length, 0);
+  f.session.name = '当前名字';
+  f.idle(Object.assign(Object.create({ displayTitle: '伪造继承标题' }), { sessionId: f.session.id }));
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0][1][2], 'Pi Web · 当前名字');
+});
+
+test('Web hosted: display titles do not announce stopped, disabled or unarmed tasks', async () => {
+  for (const scenario of ['unarmed', 'stopped', 'shutdown', 'disabled']) {
+    const f = hostedFixture();
+    if (scenario !== 'unarmed') {
+      f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+      if (scenario === 'stopped') f.events.emit('pi-web/v1/task-stop');
+      else if (scenario === 'disabled') f.notifier.setEnabled(false);
+      else f.emit('session_shutdown');
+    }
+    f.idle({ sessionId: f.session.id, displayTitle: '不应补发' });
+    assert.equal(f.calls.length, 0, scenario);
   }
 });
 

@@ -997,7 +997,9 @@ export class AgentSessionWrapper {
     // A subagent of this session is still at work: each report starts a run here, and the run
     // after the last one is the end of the task (#1434).
     if (hasUnsettledSubagentRun(this.sessionId)) return;
-    try { this.taskCompletion?.idle(this.sessionId); } catch { /* other channels remain independent */ }
+    try {
+      this.taskCompletion?.idle(this.sessionId, this.inner.sessionManager.getSessionName());
+    } catch { /* other channels remain independent */ }
     try {
       this.onAgentRunComplete?.(this.sessionId, this.inner.sessionManager.getSessionName());
     } catch (error) {

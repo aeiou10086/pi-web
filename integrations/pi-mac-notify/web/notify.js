@@ -6,7 +6,7 @@ export const NOTIFICATION_SCRIPT = `on run argv
 end run`;
 
 // Keep this helper local so each extension can be distributed on its own.
-function sessionTitle(pi, ctx) {
+function sessionTitle(pi, ctx, event) {
   function label(read, limit) {
     try {
       const value = read();
@@ -15,10 +15,14 @@ function sessionTitle(pi, ctx) {
       return Array.from(clean).slice(0, limit).join('').trim();
     } catch { return ''; }
   }
-  const name = label(() => pi.getSessionName?.(), 48) ||
-    label(() => ctx.sessionManager?.getSessionName?.(), 48) ||
-    label(() => ctx.sessionManager?.getSessionId?.(), 8);
-  return name ? `Pi Web · ${name}` : 'Pi Web';
+  // An own host field is authoritative, even when the name was cleared.
+  // Never revive a stale SDK name in that case. Older hosts read live metadata.
+  const name = event && Object.prototype.hasOwnProperty.call(event, 'sessionName')
+    ? label(() => event.sessionName, 48)
+    : label(() => pi.getSessionName?.(), 48) ||
+      label(() => ctx.sessionManager?.getSessionName?.(), 48);
+  const suffix = name || label(() => ctx.sessionManager?.getSessionId?.(), 8);
+  return suffix ? `Pi Web · ${suffix}` : 'Pi Web';
 }
 const SUBMISSION_STATES = new Set(['submitted', 'submission-unknown', 'unsupported-platform']);
 
@@ -89,9 +93,9 @@ export function createWebNotifier(pi, options = {}) {
     if (hosted) pi.events.on('pi-web/v1/task-stop', invalidate);
     if (hosted) pi.events.on('pi-web/v1/task-idle', event => {
       if (!enabled || !waiting || waiting.id !== event?.sessionId) return;
-      const { title } = waiting;
+      const { ctx } = waiting;
       waiting = undefined;
-      return submit(title);
+      return submit(sessionTitle(pi, ctx, event));
     });
   }
 
@@ -380,13 +384,13 @@ export function createWebNotifier(pi, options = {}) {
     } catch { eligible = false; }
     dispose(t);
     if (!eligible) return;
-    const title = sessionTitle(pi, ctx);
     if (hosted && t.mode === 'tui') {
       const id = ctx.sessionManager?.getSessionId?.();
-      if (validEntryId(id)) waiting = { id, title };
+      // Keep the context, not a title snapshot: background work may outlive a rename.
+      if (validEntryId(id)) waiting = { id, ctx };
       return;
     }
-    await submit(title);
+    await submit(sessionTitle(pi, ctx));
   });
   pi.on('session_start', (_event, ctx) => {
     invalidate();

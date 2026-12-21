@@ -120,8 +120,8 @@ const answer = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text'
 const omitted = { sourceEntry: { type: 'message', id: 'first', message: error }, messages: [] };
 const completed = { outcome: 'completed', continue: false, context: { pendingMessages: [] } };
 
-function retryFixture() {
-  const f = fixture(true, 'tui', 'staging');
+function retryFixture(events) {
+  const f = fixture(true, 'tui', 'staging', events);
   let messages = [];
   function append(message) {
     f.emit('message_end', { message });
@@ -144,6 +144,213 @@ function retryFixture() {
   }
   return { ...f, loop, append };
 }
+
+function hostedFixture(retry = false) {
+  const events = new EventEmitter();
+  events.on('pi-web/v1/task-idle-probe', ack => ack());
+  const f = retry ? retryFixture(events) : fixture(true, 'tui', 'staging', events);
+  const idle = (event = { sessionId: f.session.id }) => events.emit('pi-web/v1/task-idle', event);
+  return { ...f, events, idle };
+}
+
+test('Web hosted: names set or changed after settlement are read live on legacy idle', async () => {
+  for (const source of ['pi', 'ctx']) {
+    for (const initial of [undefined, '结算时旧名']) {
+      const f = hostedFixture();
+      let reads = 0;
+      f.pi.getSessionName = () => {
+        if (source !== 'pi') return undefined;
+        reads++;
+        return f.session.name;
+      };
+      f.ctx.sessionManager.getSessionName = () => { reads++; return f.session.managerName; };
+      f.session.name = f.session.managerName = initial;
+      f.start(); f.end();
+      await f.emit('agent_settled', { aborted: false });
+      assert.equal(reads, 0, 'hosted settlement must not snapshot the title');
+      assert.equal(f.calls.length, 0);
+      f.session.name = f.session.managerName = '最终会话名称';
+      f.idle(); f.idle();
+      assert.equal(reads, 1, `${source}: ${initial}`);
+      assert.equal(f.calls.length, 1);
+      assert.deepEqual(f.calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, 'Pi Web · 最终会话名称']);
+    }
+  }
+});
+
+test('Web hosted: authoritative host name bypasses stale or throwing SDK getters', async () => {
+  for (const throws of [false, true]) {
+    const f = hostedFixture();
+    let reads = 0;
+    const stale = () => {
+      reads++;
+      if (throws) throw Error('stale context');
+      return 'SDK旧名';
+    };
+    f.pi.getSessionName = f.ctx.sessionManager.getSessionName = stale;
+    f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+    f.idle({ sessionId: f.session.id, sessionName: '宿主最新名' });
+    assert.equal(reads, 0);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, 'Pi Web · 宿主最新名']);
+  }
+});
+
+test('Web hosted: own cleared host name falls back to ID, never a stale SDK name', async () => {
+  for (const sessionName of [undefined, '', '\t\u202e\u2066']) {
+    const f = hostedFixture();
+    f.session.name = 'PI旧名';
+    f.session.managerName = 'CTX旧名';
+    f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+    let reads = 0;
+    f.pi.getSessionName = f.ctx.sessionManager.getSessionName = () => { reads++; return '不许复用'; };
+    // Own undefined is meaningful; do not infer authority from truthiness.
+    const event = Object.assign(Object.create(null), { sessionId: f.session.id, sessionName });
+    f.idle(event); f.idle(event);
+    assert.equal(reads, 0);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0][1][2], 'Pi Web · 12345678');
+  }
+});
+
+test('Web hosted: inherited host name is not authoritative', async () => {
+  const f = hostedFixture();
+  f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+  f.session.name = '当前SDK名';
+  f.idle(Object.assign(Object.create({ sessionName: '非自有旧名' }), { sessionId: f.session.id }));
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0][1][2], 'Pi Web · 当前SDK名');
+});
+
+test('Web hosted: legacy idle getter failures use current manager name or metadata fallbacks', async () => {
+  for (const [managerName, idThrows, expected] of [['当前管理器名', false, 'Pi Web · 当前管理器名'],
+    [undefined, false, 'Pi Web · 12345678'], [undefined, true, 'Pi Web']]) {
+    const f = hostedFixture();
+    f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+    f.pi.getSessionName = () => { throw Error('unavailable'); };
+    f.ctx.sessionManager.getSessionName = () => {
+      if (managerName === undefined) throw Error('context unavailable');
+      return managerName;
+    };
+    if (idThrows) f.ctx.sessionManager.getSessionId = () => { throw Error('ID unavailable'); };
+    f.idle(); f.idle();
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, expected]);
+  }
+});
+
+test('Web hosted: wrong ID neither reads host name nor consumes the pending notice', async () => {
+  const f = hostedFixture();
+  f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+  let reads = 0;
+  f.idle({ sessionId: 'unrelated', get sessionName() { reads++; throw Error('must not read'); } });
+  assert.equal(reads, 0);
+  assert.equal(f.calls.length, 0);
+  const event = { sessionId: f.session.id, sessionName: '匹配的最终名' };
+  f.idle(event); f.idle(event);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0][1][2], 'Pi Web · 匹配的最终名');
+});
+
+test('Web hosted: consume synchronously before a reentrant name getter and native submission', async () => {
+  for (const host of [false, true]) {
+    const f = hostedFixture();
+    f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+    let reads = 0;
+    const name = () => { reads++; f.idle(); return '仅通知一次'; };
+    f.pi.getSessionName = name;
+    const event = { sessionId: f.session.id };
+    if (host) Object.defineProperty(event, 'sessionName', { get: name });
+    f.idle(event); f.idle(event);
+    assert.equal(reads, 1);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0][1][2], 'Pi Web · 仅通知一次');
+  }
+});
+
+test('Web hosted: final names preserve Chinese and quotes, sanitize controls and cap Unicode code points', async () => {
+  const quoted = `中文 "O'Reilly"; $(echo test)`;
+  for (const host of [false, true]) {
+    for (const [name, expected] of [
+      [` \n${quoted}\r\n\0\u202e\u2066\u2028 完成 `, `${quoted} 完成`],
+      ['中文🌙'.repeat(20), '中文🌙'.repeat(16)],
+    ]) {
+      const f = hostedFixture();
+      f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+      f.session.name = name;
+      f.idle(host ? { sessionId: f.session.id, sessionName: name } : undefined);
+      assert.equal(f.calls.length, 1);
+      const [file, args, options] = f.calls[0];
+      assert.equal(file, '/usr/bin/osascript');
+      assert.deepEqual(args, ['-e', web.NOTIFICATION_SCRIPT, `Pi Web · ${expected}`]);
+      assert.equal(options.shell, false);
+      assert.match(args[1], /display notification "任务已完成"/);
+      assert.doesNotMatch(args[1], /private prompt|private reply|O'Reilly/);
+      if (name.startsWith('中文🌙')) assert.equal(Array.from(expected).length, 48);
+    }
+  }
+});
+
+test('Web hosted: stop, session replacement and reload still discard waiting notifications', async () => {
+  for (const reason of ['task-stop', 'session_before_switch', 'session_before_fork', 'session_before_tree',
+    'session_tree', 'session_start', 'session_shutdown']) {
+    const f = hostedFixture();
+    f.start(); f.end(); await f.emit('agent_settled', { aborted: false });
+    if (reason === 'task-stop') f.events.emit('pi-web/v1/task-stop');
+    else f.emit(reason, { reason: 'reload' });
+    f.idle({ sessionId: f.session.id, sessionName: '不补发' });
+    assert.equal(f.calls.length, 0, reason);
+  }
+});
+
+test('Web hosted: waiting for child completion and a parent summary uses the latest final idle name', async () => {
+  for (const host of [false, true]) {
+    const f = hostedFixture(true);
+    f.loop(answer);
+    f.emit('agent_before_settle', completed);
+    await f.emit('agent_settled', { aborted: false });
+    assert.equal(f.calls.length, 0, 'parent settled while child work remains');
+    f.session.name = '等待子任务时改名';
+    // No input event: inherit only the same waiting parent ID, as before.
+    f.ctx.signal = new AbortController().signal;
+    f.emit('agent_start');
+    f.idle({ sessionId: f.session.id, sessionName: '汇总还未结束' });
+    assert.equal(f.calls.length, 0);
+    f.append({ role: 'custom', customType: 'pi-web:subagent-notification',
+      details: { kind: 'pi-web-subagent', sessionId: 'child-session', status: 'completed' } });
+    f.loop(answer, 'summary');
+    f.emit('agent_before_settle', completed);
+    await f.emit('agent_settled', { aborted: false });
+    f.session.name = '后台任务结束后的最终名';
+    assert.equal(f.calls.length, 0, 'summary settlement still requires final host idle');
+    const event = { sessionId: f.session.id };
+    if (host) {
+      f.session.name = f.session.managerName = 'SDK缓存旧名';
+      event.sessionName = '后台任务结束后的最终名';
+    }
+    f.idle(event); f.idle(event);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.calls[0][1], ['-e', web.NOTIFICATION_SCRIPT, 'Pi Web · 后台任务结束后的最终名']);
+  }
+});
+
+test('Web hosted: a resumed parent still requires matching ID and a successful child report', async () => {
+  for (const scenario of ['wrong ID', 'missing report', 'failed', 'cancelled', 'unknown']) {
+    const f = hostedFixture(true);
+    f.loop(answer); f.emit('agent_before_settle', completed);
+    await f.emit('agent_settled', { aborted: false });
+    if (scenario === 'wrong ID') f.session.id = 'another-parent';
+    f.ctx.signal = new AbortController().signal;
+    f.emit('agent_start');
+    if (scenario !== 'missing report') f.append({ role: 'custom', customType: 'pi-web:subagent-notification',
+      details: { kind: 'pi-web-subagent', sessionId: 'child-session',
+        status: scenario === 'wrong ID' ? 'completed' : scenario } });
+    f.loop(answer, 'summary'); f.emit('agent_before_settle', completed);
+    await f.emit('agent_settled', { aborted: false });
+    f.idle({ sessionId: f.session.id, sessionName: '不应通知' });
+    assert.equal(f.calls.length, 0, scenario);
+  }
+});
 
 test('Web: omitted empty error → fresh loop → notify once at final settlement', async () => {
   const { loop, emit, calls, session } = retryFixture();

@@ -862,6 +862,24 @@ test("renders user-message images as buttons that open a larger preview", () => 
   assert.match(html, /<img[^>]+src="data:image\/png;base64,YWJj"/);
 });
 
+test("messages showing the same local markdown image use different cache versions", () => {
+  const content = [{ type: "text", text: "![preview](resume/delivery/preview.png)" }];
+  const srcOf = (html) => html.match(/src="([^"]*resume\/delivery\/preview\.png[^"]*)"/)?.[1];
+  const first = srcOf(renderMessage({ role: "assistant", content, timestamp: 1000 }, { entryId: "assistant-a", cwd: "/home/me/project" }));
+  const again = srcOf(renderMessage({ role: "assistant", content, timestamp: 1000 }, { entryId: "assistant-a", cwd: "/home/me/project" }));
+  const second = srcOf(renderMessage({ role: "assistant", content, timestamp: 2000 }, { entryId: "assistant-b", cwd: "/home/me/project" }));
+  const user = srcOf(renderMessage({ role: "user", content: "![preview](resume/delivery/preview.png)", timestamp: 3000 }, { entryId: "user-a", cwd: "/home/me/project" }));
+
+  assert.ok(first, "assistant markdown image has a local file URL");
+  assert.ok(second, "second assistant markdown image has a local file URL");
+  assert.ok(user, "user markdown image has a local file URL");
+  assert.match(first, /type=read&amp;v=assistant-a$/);
+  assert.equal(again, first);
+  assert.match(second, /type=read&amp;v=assistant-b$/);
+  assert.notEqual(second, first);
+  assert.match(user, /type=read&amp;v=user-a$/);
+});
+
 test("marks apply_patch returned failures as errors even when isError is unset", () => {
   const block = {
     type: "toolCall",

@@ -23,6 +23,8 @@ interface MarkdownBodyProps {
   children: string;
   className?: string;
   isStreaming?: boolean;
+  /** Identifies the message holding this markdown, so local media URLs differ across messages. */
+  mediaVersion?: string | number;
   cwd?: string;
   onOpenFile?: (filePath: string, target?: FileLinkTarget) => void;
   /** A document reader's own links: relative paths and `#headings` stay in the reader. */
@@ -37,8 +39,9 @@ function MarkdownImage({
   src,
   alt,
   cwd,
+  mediaVersion,
   ...props
-}: ComponentProps<"img"> & ExtraProps & { cwd?: string }) {
+}: ComponentProps<"img"> & ExtraProps & { cwd?: string; mediaVersion?: string | number }) {
   const insideLink = useContext(MarkdownLinkContext);
   delete props.node;
   const href = typeof src === "string" ? src : undefined;
@@ -47,7 +50,7 @@ function MarkdownImage({
   // remote transcript must not start a separate, unbound local file read.
   if (filePath && (isRemoteIoPath(filePath) || (cwd && isRemoteIoPath(cwd)))) return <>{alt}</>;
   const mediaSrc = filePath
-    ? `/api/files/${encodeFilePathForApi(filePath)}?type=read`
+    ? `/api/files/${encodeFilePathForApi(filePath)}?type=read${mediaVersion === undefined || mediaVersion === "" ? "" : `&v=${encodeURIComponent(String(mediaVersion))}`}`
     : href;
   // `![](take.wav)` is how a model shows a sound or clip it made, and an <img>
   // cannot play it. The file API already streams both with range requests.
@@ -161,7 +164,7 @@ function renderFence(lang: string, code: string, isStreaming: boolean | undefine
   return <CodeBlock code={code} lang={lang} isStreaming={isStreaming} />;
 }
 
-export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, cwd, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout }: MarkdownBodyProps) {
+export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, mediaVersion, cwd, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout }: MarkdownBodyProps) {
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
   // A streaming reply grows by a few characters per chunk; parsing all of it
   // each time made a long reply quadratic. Its finished blocks keep their
@@ -245,7 +248,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       );
     },
     img(props) {
-      return <MarkdownImage cwd={cwd} {...props} />;
+      return <MarkdownImage cwd={cwd} mediaVersion={mediaVersion} {...props} />;
     },
     ol({ node, start, style, ...props }) {
       // An outside marker wider than the list's start padding is clipped by
@@ -269,7 +272,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
         </div>
       );
     },
-  }), [cwd, isStreaming, onOpenFile, onNavigateLink]);
+  }), [cwd, isStreaming, mediaVersion, onOpenFile, onNavigateLink]);
 
   return (
     <div className={["markdown-body", "markdown-bidi", className].filter(Boolean).join(" ")}>

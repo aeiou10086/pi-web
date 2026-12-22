@@ -342,6 +342,19 @@ test("opens markdown images in the shared image preview", () => {
   assert.match(remoteHtml, /<img[^>]+src="https:\/\/example\.com\/logo\.png"/);
 });
 
+test("versions local markdown media per message so an updated file is not hidden by the browser image cache", () => {
+  const markdown = "![chart](docs/tmp/chart.png) ![take](out/take.wav) ![remote](https://example.com/chart.png)";
+  const first = renderMarkdown(markdown, { mediaVersion: "message-1" });
+  const second = renderMarkdown(markdown, { mediaVersion: "message-2" });
+
+  assert.match(first, /src="\/api\/files\/home\/me\/project\/docs\/tmp\/chart\.png\?type=read&amp;v=message-1"/);
+  assert.match(first, /src="\/api\/files\/home\/me\/project\/out\/take\.wav\?type=read&amp;v=message-1"/);
+  assert.match(second, /src="\/api\/files\/home\/me\/project\/docs\/tmp\/chart\.png\?type=read&amp;v=message-2"/);
+  assert.match(second, /src="\/api\/files\/home\/me\/project\/out\/take\.wav\?type=read&amp;v=message-2"/);
+  assert.doesNotMatch(first, /example\.com\/chart\.png\?/);
+  assert.doesNotMatch(first, /\?type=read&amp;v=message-2/);
+});
+
 test("keeps linked markdown images as links instead of nested preview buttons", () => {
   const html = renderMarkdown("[![diagram](docs/tmp/diagram.png)](https://example.com/docs)");
 

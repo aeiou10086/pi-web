@@ -13,6 +13,8 @@ apply([{
   images: [
     [retry.both, retry.bothWithContentFilter],
     [retry.throttle, retry.throttleWithContentFilter],
+    [retry.poolQuotaNoThrottle, retry.poolQuotaNoThrottle],
+    [retry.poolQuota, retry.poolQuota],
   ],
   transform: text => replaceOnce(text, anchor, `${anchor}\n${addition}`),
 }]);

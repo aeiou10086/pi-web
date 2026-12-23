@@ -26,7 +26,8 @@ const provider = 'dist/utils/provider-retry.js';
 const native = 'dist/utils/openrouter-finish-reason.js';
 const scripts = ['encrypted-retry', 'retry-stream-ended', 'encrypted-content-strip', 'chat-finish-error'];
 const contentFilter = 'content-filter-retry';
-const copiedScripts = [...scripts, contentFilter];
+const poolQuota = 'pool-quota-retry';
+const copiedScripts = [...scripts, contentFilter, poolQuota];
 const script = name => `patches/apply-pi-${name}.mjs`;
 const read = (...path) => readFileSync(join(...path), 'utf8');
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -74,8 +75,9 @@ test('both classifier orders converge; all scripts preflight and no-op on reappl
     const order = index ? [...scripts].reverse() : scripts;
     for (const name of order) patch(dir, name);
     patch(dir, contentFilter);
+    patch(dir, poolQuota);
     const patched = snapshot(dir);
-    for (const name of [...order, contentFilter]) patch(dir, name);
+    for (const name of [...order, contentFilter, poolQuota]) patch(dir, name);
     assert.deepEqual(snapshot(dir), patched);
     for (const file of [classifier, responses, completions]) assert.equal(read(dir, ai, file), read(dir, nested, file));
   }
@@ -126,7 +128,7 @@ let dir, original, retry, AgentSession, responseApi, unmodified;
 before(t => {
   dir = fixture(t);
   unmodified = read(dir, ai, classifier);
-  for (const name of [...scripts, contentFilter]) patch(dir, name);
+  for (const name of [...scripts, contentFilter, poolQuota]) patch(dir, name);
   original = evaluate(unmodified, retryExports);
   retry = evaluate(read(dir, ai, classifier), retryExports);
   responseApi = evaluate(read(dir, ai, shared), '({ prepareResponsesPrompt, processResponsesStream })', {
@@ -154,7 +156,17 @@ test('local-reference 0b818ae8: only declared pattern edits; retry logic is byte
     .replace(`
     // An OpenAI-compatible stream that ended with content moderation (\`content_filter\`);
     // gateways may reject one attempt while a retry succeeds. See \`mapStopReason\`.
-    "provider finish_reason: content_filter",`, '');
+    "provider finish_reason: content_filter",`, '')
+    .replace(`function isPoolQuotaRateLimit(message) {
+    if (!Array.isArray(message.content) || message.content.length !== 0) return false;
+    const text = message.errorMessage;
+    return !/\\binsufficient_quota\\b/i.test(text)
+        && /\\bRESOURCE_EXHAUSTED\\b/i.test(text)
+        && /Quota exceeded for metric:\\s*\\S*generate_content_[a-z0-9_]+/i.test(text)
+        && /\\b(?:tokens|requests) per minute\\b/i.test(text);
+}
+`, '')
+    .replace('    if (isPoolQuotaRateLimit(message)) return true;\n', '');
   assert.equal(reverted, unmodified);
 });
 
@@ -455,6 +467,16 @@ test('Chat: finish_reason content_filter joins the configured auto-retry budget'
   const disabled = state({ enabled: false });
   assert.equal(await disabled.decide(structuredClone(message)), false);
   assert.equal(disabled.events.length, 0);
+});
+
+test('pool quota classifier admits only empty per-minute RESOURCE_EXHAUSTED metric errors', () => {
+  const real = '429: {"code":429,"message":"You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_paid_tier_input_token_count, limit: 2000000, model: gemini-4-hydrogen, description: Generate content input tokens per minute limit exceeded on Tier 1. Please retry in 20.071548517s.","status":"RESOURCE_EXHAUSTED","type":"upstream_error"}';
+  assert.equal(retry.isRetryableAssistantError({ ...failure(real), content: [] }), true);
+  assert.equal(retry.isRetryableAssistantError({ ...failure(real), content: [{ type: 'text', text: 'partial' }] }), false);
+  assert.equal(retry.isRetryableAssistantError({ ...failure(real.replace('per minute', 'per day')), content: [] }), false);
+  assert.equal(retry.isRetryableAssistantError({ ...failure(real.replace('RESOURCE_EXHAUSTED', 'PERMISSION_DENIED')), content: [] }), false);
+  assert.equal(retry.isRetryableAssistantError({ ...failure(real + ' insufficient_quota'), content: [] }), false);
+  assert.equal(retry.isRetryableAssistantError({ ...failure(real), stopReason: 'aborted', content: [] }), false);
 });
 
 test('Responses without ciphertext: only the configured outer budget can schedule recovery', async () => {

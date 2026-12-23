@@ -29,7 +29,7 @@ function rateDiagnostic(message) {
 
 apply([{
   file: 'utils/retry.js',
-  images: [[retry.both, retry.throttle], [retry.bothWithContentFilter, retry.throttleWithContentFilter], [retry.throttleWithContentFilter, retry.throttleWithContentFilter]],
+  images: [[retry.both, retry.throttle], [retry.bothWithContentFilter, retry.throttleWithContentFilter], [retry.throttleWithContentFilter, retry.throttleWithContentFilter], [retry.poolQuota, retry.poolQuota]],
   transform(text) {
     text = replaceOnce(text, 'export function retryDelayMs(policy, attempt) {',
       `${throttle}\nexport function retryDelayMs(policy, attempt, error) {`);

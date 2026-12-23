@@ -45,6 +45,8 @@ export const retry = {
   both: '0345074d57600f4522b91363474a2999f5fe8359af25f96a3b22eb95c6c2c651',
   bothWithContentFilter: 'c51843ca48cacea077412e89c1d78a4c3fa727acdc1fa569bb144f893e550586',
   throttleWithContentFilter: '5f0f77a18d06b2b2d47163c8c43ab6297f49600e301d0d1172f23df569f7c28c',
+  poolQuotaNoThrottle: 'd1aca82e0eb964fb61520d62b3e8ccf44606279783c0347848222fe37e896d02',
+  poolQuota: 'a7083ed87769756b6878bcec9a88fed2db87bc94fa490a7452085af31db8b23b',
 };
 
 export const errorBody = pin('utils/error-body.js', '801ecb214fdd46b059454c515f09624c3c968eb669722dcec846b79017bd04f2');

@@ -25,6 +25,8 @@ const errorBody = 'dist/utils/error-body.js';
 const provider = 'dist/utils/provider-retry.js';
 const native = 'dist/utils/openrouter-finish-reason.js';
 const scripts = ['encrypted-retry', 'retry-stream-ended', 'encrypted-content-strip', 'chat-finish-error'];
+const contentFilter = 'content-filter-retry';
+const copiedScripts = [...scripts, contentFilter];
 const script = name => `patches/apply-pi-${name}.mjs`;
 const read = (...path) => readFileSync(join(...path), 'utf8');
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -33,7 +35,7 @@ function fixture(t, duplicate = false) {
   const dir = mkdtempSync(join(root, '.pi-synthetic-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, 'patches'));
-  for (const file of ['patches/pi-patch.mjs', ...scripts.map(script)]) {
+  for (const file of ['patches/pi-patch.mjs', ...copiedScripts.map(script)]) {
     copyFileSync(join(root, file), join(dir, file));
   }
   for (const pkg of [sdk, ai, ...(duplicate ? [nested] : [])]) {
@@ -66,13 +68,14 @@ function snapshot(dir) {
   });
 }
 
-test('both classifier orders converge; all four scripts preflight and no-op on reapplication', t => {
+test('both classifier orders converge; all scripts preflight and no-op on reapplication', t => {
   const installs = [fixture(t, true), fixture(t, true)];
   for (const [index, dir] of installs.entries()) {
     const order = index ? [...scripts].reverse() : scripts;
     for (const name of order) patch(dir, name);
+    patch(dir, contentFilter);
     const patched = snapshot(dir);
-    for (const name of order) patch(dir, name);
+    for (const name of [...order, contentFilter]) patch(dir, name);
     assert.deepEqual(snapshot(dir), patched);
     for (const file of [classifier, responses, completions]) assert.equal(read(dir, ai, file), read(dir, nested, file));
   }
@@ -123,7 +126,7 @@ let dir, original, retry, AgentSession, responseApi, unmodified;
 before(t => {
   dir = fixture(t);
   unmodified = read(dir, ai, classifier);
-  for (const name of scripts) patch(dir, name);
+  for (const name of [...scripts, contentFilter]) patch(dir, name);
   original = evaluate(unmodified, retryExports);
   retry = evaluate(read(dir, ai, classifier), retryExports);
   responseApi = evaluate(read(dir, ai, shared), '({ prepareResponsesPrompt, processResponsesStream })', {
@@ -139,7 +142,7 @@ const failure = errorMessage => ({ role: 'assistant', stopReason: 'error', conte
 const encrypted = '400 {"code":"invalid_encrypted_content"}';
 const ended = 'Upstream stream ended before the terminal event';
 
-test('local-reference 0b818ae8: only the two legacy pattern edits; retry logic is byte-identical', () => {
+test('local-reference 0b818ae8: only declared pattern edits; retry logic is byte-identical', () => {
   const reverted = read(dir, ai, classifier)
     .replace(String.raw`    "\\binvalid_encrypted_content\\b",
     "encrypted content for item [^\\r\\n]*could not be verified",
@@ -147,7 +150,11 @@ test('local-reference 0b818ae8: only the two legacy pattern edits; retry logic i
     "encrypted content could not be decrypted or parsed",
 `, '')
     .replace('    "stream ended before",', `    "stream ended before message_stop",
-    "stream ended before a terminal response event",`);
+    "stream ended before a terminal response event",`)
+    .replace(`
+    // An OpenAI-compatible stream that ended with content moderation (\`content_filter\`);
+    // gateways may reject one attempt while a retry succeeds. See \`mapStopReason\`.
+    "provider finish_reason: content_filter",`, '');
   assert.equal(reverted, unmodified);
 });
 
@@ -420,7 +427,7 @@ test('Chat: 1.10 generic matcher must not bypass legacy session exclusions, incl
   for (const message of [unsafe, decorated, tool, await chat([finish]), await chat([partial, nativeChoice]),
     await chat([partial, { native_finish_reason: 'content_filter' }, finish]),
     await chat([partial, { error: { code: '503' } }, finish]), await chat([partial, { delta: { refusal: 'no' } }, finish]),
-    await chat([partial, { finish_reason: 'content_filter' }]), { ...bare, api: 'openai-responses' },
+    { ...bare, api: 'openai-responses' },
     { ...bare, rawStopReason: undefined }, { ...bare, stopReason: 'aborted' }, { ...bare, overflow: true },
     { ...bare, content: [{ type: 'unknown' }] }]) {
     const f = state();
@@ -429,6 +436,25 @@ test('Chat: 1.10 generic matcher must not bypass legacy session exclusions, incl
     assert.deepEqual(f.events, []);
   }
   for (const block of bare.content) assert.equal(state()._isRetryableError({ ...bare, content: [block] }), true);
+});
+
+test('Chat: finish_reason content_filter joins the configured auto-retry budget', async () => {
+  const message = await chat([partial, { finish_reason: 'content_filter' }]);
+  assert.equal(message.stopReason, 'error');
+  assert.equal(message.errorMessage, 'Provider finish_reason: content_filter');
+  assert.equal(retry.isRetryableAssistantError(message), true);
+  assert.equal(retry.isRetryableAssistantError({ ...message, stopReason: 'aborted' }), false);
+  const bounded = state({ maxRetries: 2 });
+  for (const expected of [true, true, false]) assert.equal(await bounded.decide(structuredClone(message)), expected);
+  assert.deepEqual(bounded.events.slice(0, 2).map(e => [e.type, e.maxAttempts, e.delayMs]), [
+    ['auto_retry_start', 2, 25], ['auto_retry_start', 2, 50],
+  ]);
+  assert.deepEqual({ ...bounded.events.at(-1) }, {
+    type: 'auto_retry_end', success: false, attempt: 2, finalError: 'Provider finish_reason: content_filter',
+  });
+  const disabled = state({ enabled: false });
+  assert.equal(await disabled.decide(structuredClone(message)), false);
+  assert.equal(disabled.events.length, 0);
 });
 
 test('Responses without ciphertext: only the configured outer budget can schedule recovery', async () => {

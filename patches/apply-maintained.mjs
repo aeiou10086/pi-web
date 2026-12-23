@@ -18,7 +18,8 @@ const modules = {
   'pi-coding-agent': ['core/agent-session', 'core/compaction/compaction', 'core/compaction/branch-summarization'],
 };
 const patches = ['encrypted-retry', 'retry-stream-ended', 'encrypted-content-strip', 'chat-finish-error',
-  'stop-turn-boundary', 'compaction-reasoning', 'compaction-fallback', 'rate-limit'].map(name => `apply-pi-${name}.mjs`);
+  'stop-turn-boundary', 'compaction-reasoning', 'compaction-fallback', 'rate-limit',
+  'content-filter-retry'].map(name => `apply-pi-${name}.mjs`);
 const files = Object.entries(modules).flatMap(([pkg, names]) => ['package.json', ...names.map(name => `dist/${name}.js`)]
   .map(file => `${scope}/${pkg}/${file}`));
 function local(path) {

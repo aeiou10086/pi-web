@@ -4,7 +4,7 @@ import { apply, replaceOnce, retry } from './pi-patch.mjs';
 const anchor = '    "http2 request did not get a response",';
 apply([{
   file: 'utils/retry.js',
-  images: [[retry.throttle, retry.throttle], [retry.base, retry.encrypted], [retry.ended, retry.both]],
+  images: [[retry.throttle, retry.throttle], [retry.base, retry.encrypted], [retry.ended, retry.both], [retry.bothWithContentFilter, retry.bothWithContentFilter], [retry.throttleWithContentFilter, retry.throttleWithContentFilter]],
   transform: text => replaceOnce(text, anchor, String.raw`${anchor}
     "\\binvalid_encrypted_content\\b",
     "encrypted content for item [^\\r\\n]*could not be verified",

@@ -43,6 +43,8 @@ export const retry = {
   encrypted: 'ef7068fb75bd0be7e35aa8d5b7d0c0935d6e21d28652af933ba1897689dfda3c',
   ended: '56e1f109822628e65872ced9cb718f40b07cf9007013f10eb51f51d2aea86a8a',
   both: '0345074d57600f4522b91363474a2999f5fe8359af25f96a3b22eb95c6c2c651',
+  bothWithContentFilter: 'c51843ca48cacea077412e89c1d78a4c3fa727acdc1fa569bb144f893e550586',
+  throttleWithContentFilter: '5f0f77a18d06b2b2d47163c8c43ab6297f49600e301d0d1172f23df569f7c28c',
 };
 
 export const errorBody = pin('utils/error-body.js', '801ecb214fdd46b059454c515f09624c3c968eb669722dcec846b79017bd04f2');

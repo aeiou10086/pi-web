@@ -40,7 +40,7 @@ import { SIDE_SESSION_NAME, sideChatNameFrom } from "./session-family";
 import { getLiveSubagentStatus, hasUnsettledSubagentRun } from "./subagent-runtime";
 import type { remoteSessionState } from "./remote-session";
 import type { RemoteWorkspace } from "./remote-workspace";
-import { liveRemoteTool, remoteToolNames } from "./remote-agent-tools";
+import { liveNativeRemoteTool, liveRemoteTool, remoteToolNames } from "./remote-agent-tools";
 import { resolveShellTools } from "./powershell-settings";
 import type { McpHost } from "./mcp-host";
 import type { DebugMcpHost, DebugWrapperSnapshot } from "./debug-types";
@@ -159,6 +159,7 @@ type ExtensionCommandContextActionsLike = {
 type WrapperMcpHost = Pick<McpHost, "prepareForPrompt" | "dispose"> & Partial<Pick<McpHost, "debugSnapshot">>;
 
 type AgentSessionWrapperOptions = {
+  nativeSsh?: boolean;
   remote?: RemoteWorkspace;
   /**
    * The web plugin host on this session's event bus (ADR 0008, lib/web-plugins.ts). Absent
@@ -316,6 +317,7 @@ function commandRule(type: string): CommandRule {
 
 export interface RpcSessionStartOptions {
   remote?: RemoteWorkspace;
+  nativeSsh?: boolean;
   /** Latest extension state carried only when rebuilding an unflushed wrapper. */
   remoteState?: ReturnType<typeof remoteSessionState>;
   toolNames?: string[];
@@ -438,6 +440,7 @@ export class AgentSessionWrapper {
   private readonly mcpHost?: WrapperMcpHost;
   private readonly chatOnlyExtensionModel?: { provider: string; id: string };
   readonly remote?: RemoteWorkspace;
+  readonly nativeSsh: boolean;
   private readonly sideChat: boolean;
   private readonly afterSessionStart?: () => Promise<void>;
   private deferredStartupModel: StartupModelTarget | null;
@@ -521,6 +524,7 @@ export class AgentSessionWrapper {
     this.mcpHost = options.mcpHost;
     this.chatOnlyExtensionModel = options.chatOnlyExtensionModel;
     this.remote = options.remote;
+    this.nativeSsh = !options.remote && options.nativeSsh === true;
     this.sideChat = options.sideChat === true;
     this.afterSessionStart = options.afterSessionStart;
     this.deferredStartupModel = options.deferredStartupModel ?? null;
@@ -1340,7 +1344,7 @@ export class AgentSessionWrapper {
 
   /** Apply a coding tool selection; `carry` defaults to the tools active now. */
   setActiveToolSelection(toolNames: string[], carry: readonly string[] = this.inner.getActiveToolNames()): void {
-    this.inner.setActiveToolsByName(this.remote ? remoteToolNames(toolNames) : resolveActiveToolNames(this.inner, toolNames, carry));
+    this.inner.setActiveToolsByName(this.remote || this.nativeSsh ? remoteToolNames(toolNames) : resolveActiveToolNames(this.inner, toolNames, carry));
   }
 
   /**
@@ -2470,17 +2474,23 @@ export class AgentSessionWrapper {
       // A remote ! command must not reach a local user_bash handler, even
       // when the extension is missing, or for a Chat-only session.
       let ssh;
-      if (this.remote) {
+      if (this.remote || this.nativeSsh) {
         await this.waitForExtensionsBound();
         if (!this.inner.getActiveToolNames().includes("bash")) throw refusal("SSH bash not enabled for this session", 409);
         const id = randomUUID();
         const ctx = this.inner.extensionRunner.createToolContext?.(id, undefined);
         if (!ctx) throw refusal("SSH bash unavailable: no extension tool context", 409);
-        const live = await liveRemoteTool(
-          this.remote, this.inner.sessionManager, this.inner.resourceLoader.getExtensions?.().extensions ?? [],
-          "bash", id, undefined, ctx,
-        );
-        ssh = live.operations;
+        if (this.remote) {
+          const live = await liveRemoteTool(
+            this.remote, this.inner.sessionManager, this.inner.resourceLoader.getExtensions?.().extensions ?? [],
+            "bash", id, undefined, ctx,
+          );
+          ssh = live.operations;
+        } else {
+          await liveNativeRemoteTool(
+            this.inner.resourceLoader.getExtensions?.().extensions ?? [], "bash", id, undefined, ctx,
+          );
+        }
       }
       const hooked = ssh ? undefined : await this.inner.extensionRunner.emitUserBash?.({
         type: "user_bash",
@@ -2491,6 +2501,9 @@ export class AgentSessionWrapper {
         // The runner's extension_error is the notice, as pi's TUI shows it once.
         throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: EXTENSION_REPORTED_CODE });
       });
+      if (this.nativeSsh && !ssh && !hooked?.result && !hooked?.operations) {
+        throw refusal("SSH routing is not active; refusing local execution", 409);
+      }
       let result;
       if (hooked?.result) {
         this.inner.recordBashResult?.(bashCommand, hooked.result, { excludeFromContext });
@@ -2501,9 +2514,9 @@ export class AgentSessionWrapper {
           // An extension's operations get what pi gives them: no `env` (its
           // executor's own, a sandbox's). Wrapping them would hand the host's
           // environment and agent bin directory into that sandbox.
-          operations: ssh ?? hooked?.operations ?? createProjectCommandBashOperations({
+          operations: ssh ?? hooked?.operations ?? (this.nativeSsh ? undefined : createProjectCommandBashOperations({
             shellPath: this.inner.settingsManager.getShellPath(),
-          }),
+          })),
         });
       }
       this.persistBashOnlySession();

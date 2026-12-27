@@ -14,7 +14,7 @@ import {
 } from "./project-command-env";
 import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, readSessionHeader, resolveSessionPath } from "./session-reader";
 import { realPathOrResolved } from "./paths";
-import { confirmedSshRestoreSeed, remoteSessionState, seedRemoteSession } from "./remote-session";
+import { confirmedSshRestoreSeed, nativeSshToolRouting, remoteSessionState, seedRemoteSession } from "./remote-session";
 import { remoteToolOptions } from "./remote-agent-tools";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { notifySessionComplete } from "./web-push";
@@ -843,7 +843,9 @@ export async function startRpcSession(
   // SSH needs an explicit SDK allow-list, which disables pi's automatic restore.
   // Replay the active branch, including pre-compaction deltas. Only a missing
   // loadout permits defaults; an empty or entirely unsupported one grants nothing.
-  const restoreRemoteTools = remote && !sideChatTools && pinnedToolNames === undefined;
+  const nativeSsh = !remote && nativeSshToolRouting(sessionManager.getBranch());
+  const remoteRouting = remote || nativeSsh;
+  const restoreRemoteTools = remoteRouting && !sideChatTools && pinnedToolNames === undefined;
   const systemMessages = sideChatTools || restoreRemoteTools
     ? sessionManager.getBranch().flatMap((entry) => (
         entry.type === "message" && entry.message.role === "system" ? [entry.message] : []
@@ -908,19 +910,19 @@ export async function startRpcSession(
     const exactSystemPromptExtension = createExactSystemPromptExtension(() => exactSystemPromptRef.current?.());
     // codemode, tool-search, and mcp, as the pi CLI loads them, and the host that decides
     // which MCP servers the session connects (ADR 0006).
-    const builtins = remote || subagentResources || chatOnly || sideChatTools
+    const builtins = remoteRouting || subagentResources || chatOnly || sideChatTools
       ? undefined
       : await createPiWebBuiltinExtensions({ agentDir });
     // A side chat loads only `codemode`, where a normal session loads all three (ADR 0007).
-    const sideBuiltins = sideChatTools && !remote ? await createSideChatBuiltinExtensions() : [];
-    const subagentCodemode = !remote && subagentResources?.codemode
+    const sideBuiltins = sideChatTools && !remoteRouting ? await createSideChatBuiltinExtensions() : [];
+    const subagentCodemode = !remoteRouting && subagentResources?.codemode
       ? await createSubagentCodemodeExtension({
           agentDir,
           cwd: sessionCwd,
           projectTrusted: () => settingsManager.isProjectTrusted(),
         })
       : undefined;
-    const subagentMcp = !remote && subagentResources?.mcp
+    const subagentMcp = !remoteRouting && subagentResources?.mcp
       ? await createSubagentMcpExtensions({
           agentDir,
           cwd: sessionCwd,
@@ -971,7 +973,7 @@ export async function startRpcSession(
           }
         : chatOnly
           ? { ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS, extensionFactories: [exactSystemPromptExtension] }
-        : remote
+        : remoteRouting
           // Discover pi-ssh-remote, but never install local shell or subagent factories.
           ? { extensionFactories: [llamaCppExtension] }
         : {
@@ -1003,7 +1005,7 @@ export async function startRpcSession(
       },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
-    if (!remote && subagentResources?.codemode
+    if (!remoteRouting && subagentResources?.codemode
       && !services.resourceLoader.getExtensions().extensions.some((extension) => extension.tools.has("codemode"))) {
       throw new Error("Code mode is unavailable: builtin:codemode was not registered");
     }
@@ -1092,11 +1094,12 @@ export async function startRpcSession(
       : undefined;
     // session_start can register tools late and reactivate everything in
     // the allow-list. Never put an unselected remote tool into that list.
-    const remoteTools = remote && remoteToolOptions(
+    // Keep undefined, not false: false ?? toolsOption drops the side/subagent tool allow-list.
+    const remoteTools = remoteRouting ? remoteToolOptions(
       remote, sessionManager, () => services.resourceLoader.getExtensions(),
       sideChatTools ? sideExecutableToolNames(pinnedToolNames, systemMessages)
         : selectedToolNames ?? settingsManager.getDefaultTools(),
-    );
+    ) : undefined;
     const { session: inner, modelFallbackMessage } = await createAgentSessionFromServices({
       services,
       sessionManager,
@@ -1167,6 +1170,7 @@ export async function startRpcSession(
       : undefined;
     const wrapper = new AgentSessionWrapper(inner, {
       remote,
+      nativeSsh,
       webPlugins,
       rememberWebCards: !chatOnly && !subagentResources && !isSideChat,
       exactSystemPrompt,

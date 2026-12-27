@@ -15,9 +15,9 @@ export function remoteToolNames(names: readonly string[]): string[] {
 
 /** A saved connected:true requests a reconnect; it cannot confirm session_start
  * succeeded. Check pi-ssh-remote's live status (0.1.13) for both tools and `!`. */
-export async function liveRemoteTool(
-  remote: RemoteWorkspace, manager: SessionManager, extensions: LoadExtensionsResult["extensions"],
-  name: string, id: string, signal: AbortSignal | undefined, ctx: ExtensionToolContext,
+export async function liveNativeRemoteTool(
+  extensions: LoadExtensionsResult["extensions"], name: string, id: string,
+  signal: AbortSignal | undefined, ctx: ExtensionToolContext,
 ) {
   const ssh = extensions.find((ext) => /(?:^|[/\\])pi-ssh-remote(?:[/\\]|\.[cm]?[jt]s$|$)/.test(ext.path));
   const status = ssh?.tools.get("remote")?.definition;
@@ -29,7 +29,15 @@ export async function liveRemoteTool(
     throw refusal("SSH routing is not active; refusing local execution", 409);
   }
   signal?.throwIfAborted();
-  return { tool, operations: remoteSessionOperations(remote, manager.getEntries()) };
+  return { tool };
+}
+
+export async function liveRemoteTool(
+  remote: RemoteWorkspace, manager: SessionManager, extensions: LoadExtensionsResult["extensions"],
+  name: string, id: string, signal: AbortSignal | undefined, ctx: ExtensionToolContext,
+) {
+  const live = await liveNativeRemoteTool(extensions, name, id, signal, ctx);
+  return { tool: live.tool, operations: remoteSessionOperations(remote, manager.getEntries()) };
 }
 
 /**
@@ -39,7 +47,7 @@ export async function liveRemoteTool(
  * Resolve the live extension again per call (reload replaces its closures).
  */
 export function remoteToolOptions(
-  remote: RemoteWorkspace,
+  remote: RemoteWorkspace | undefined,
   manager: SessionManager,
   extensions: () => LoadExtensionsResult,
   allowed: readonly string[] = SSH_TOOLS,
@@ -50,7 +58,9 @@ export function remoteToolOptions(
   const customTools = schemas.filter(({ name }) => tools.includes(name)).map(({ name, label, description, parameters, prepareArguments }): ToolDefinition => ({
     name, label, description, parameters, prepareArguments,
     async execute(id, args, signal, onUpdate, ctx) {
-      const { tool } = await liveRemoteTool(remote, manager, extensions().extensions, name, id, signal, ctx);
+      const { tool } = remote
+        ? await liveRemoteTool(remote, manager, extensions().extensions, name, id, signal, ctx)
+        : await liveNativeRemoteTool(extensions().extensions, name, id, signal, ctx);
       return tool.execute(id, args, signal, onUpdate, ctx);
     },
   }));

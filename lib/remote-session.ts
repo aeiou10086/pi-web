@@ -63,6 +63,28 @@ export function remoteSessionState(entries: readonly SessionEntry[]) {
   return entry?.type === "custom" ? entry : undefined;
 }
 
+/** Native pi-ssh-remote state is enough for a temporary local-session SSH
+ * connection. Unlike picker workspaces it has no anchor or pin. Only the
+ * active branch matters: the extension restores its latest state on reload. */
+export function nativeSshState(entries: readonly SessionEntry[]) {
+  const entry = latest(entries, REMOTE_SESSION_STATE_ENTRY_TYPE);
+  if (!entry || entry.type !== "custom" || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) return undefined;
+  const data = entry.data as Record<string, unknown>;
+  if (data.version !== 1) return undefined;
+  if (data.connected === false) return Object.keys(data).length === 2 ? { connected: false as const } : undefined;
+  if (data.connected !== true || typeof data.command !== "string" || /[\r\n\0]/.test(data.command)
+    || !parseSshCommand(data.command) || typeof data.cwd !== "string" || !data.cwd.startsWith("/")
+    || data.cwd.includes("\0") || typeof data.routeRemoteTools !== "boolean"
+    || (data.forwards !== undefined && (!Array.isArray(data.forwards)
+      || !data.forwards.every((value) => typeof value === "string" && !/[\r\n\0]/.test(value))))) return undefined;
+  return { connected: true as const, command: data.command, cwd: data.cwd, routeRemoteTools: data.routeRemoteTools };
+}
+
+export function nativeSshToolRouting(entries: readonly SessionEntry[]): boolean {
+  const state = nativeSshState(entries);
+  return state?.connected === true && state.routeRemoteTools;
+}
+
 /** Explicit recovery only. A legacy remote connect could leave another host
  * selected. Never let a normal start, a disconnect, or a changed key opt in.
  * The caller only confirms the pinned target; no input is used as SSH state. */
@@ -107,14 +129,11 @@ export function seedRemoteSession(
   const state = remoteSessionState(entries);
   const remote = stored ?? (requested ? checkedRemote(requested) : remoteForAnchor(cwd));
   if (!remote) {
-    // A local conversation may use pi-ssh-remote temporarily. Its explicit
-    // disconnect writes exactly this marker. The extension restores from
-    // getBranch(), so a disconnect on another branch is not sufficient.
-    if (state) {
-      const data = state.data as { version?: unknown; connected?: unknown } | null;
-      if (data?.version !== 1 || data.connected !== false || Object.keys(data).length !== 2
-        || remoteSessionState(manager.getBranch()) !== state) return invalid();
-    }
+    // A local conversation may use pi-ssh-remote temporarily. The extension
+    // reads only the active branch: a connected native state must reach startup
+    // (with guarded tools), and its exact disconnect may return to local tools.
+    const branchState = remoteSessionState(manager.getBranch());
+    if (branchState && !nativeSshState([branchState])) return invalid();
     return undefined;
   }
   if (remoteAnchorDir(remote.workspaceKey) !== normalize(cwd)

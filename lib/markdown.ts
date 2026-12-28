@@ -37,6 +37,7 @@ const markdownSanitizeSchema = {
   protocols: {
     ...defaultSchema.protocols,
     href: [...(defaultSchema.protocols?.href ?? []), "file", ...appLinkSchemes],
+    src: [...(defaultSchema.protocols?.src ?? []), "file"],
   },
   strip: [...(defaultSchema.strip || []), "iframe", "object", "style", "form"],
 };
@@ -617,13 +618,19 @@ const remarkCurrencySafeMath: Plugin = function () {
   }
 };
 
-// Drive letters otherwise look like unknown URL schemes to the sanitizer.
-// Rewrite only Markdown link destinations, before rehype and URL filtering.
+// Drive letters and sandbox artifact URLs otherwise look like unknown URL
+// schemes to the sanitizer. Rewrite only Markdown destinations, before rehype
+// and URL filtering; `sandbox:/mnt/data/x.png` is an absolute artifact path.
 function remarkWindowsFileLinks() {
   return (tree: Root): void => {
     const walk = (node: Root | Content): void => {
       if ((node.type === "link" || node.type === "definition") && /^\/?[A-Za-z]:\//.test(node.url)) {
         node.url = `file:///${node.url.replace(/^\//, "")}`;
+      }
+      if ((node.type === "link" || node.type === "definition" || node.type === "image")
+        && /^sandbox:\/(?!\/)/i.test(node.url)) {
+        const artifact = node.url.slice("sandbox:".length);
+        if (/^\/[^/]/.test(artifact) && !artifact.split("/").includes("..")) node.url = `file://${artifact}`;
       }
       if ("children" in node) node.children.forEach(walk);
     };

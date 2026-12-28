@@ -6,7 +6,7 @@ import type { Element, Root } from "hast";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
 import { resolveLocalFileHref, resolveLocalFileLink, shouldOpenLocalFileInApp, type FileLinkTarget } from "@/lib/file-links";
-import { isRemoteIoPath } from "@/lib/remote-io-path";
+import { isRemoteArtifactFile, isRemoteIoPath } from "@/lib/remote-io-path";
 import { encodeFilePathForApi } from "@/lib/file-paths";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { isExternalMarkdownHref, jumpToMarkdownFragment, markdownAppUrlTransform, markdownDocumentRehypePlugins, markdownRehypePlugins, markdownRemarkPlugins, markdownTextLayoutRemarkPlugins, markdownUrlTransform, markdownUserRemarkPlugins, normalizeDisplayMath } from "@/lib/markdown";
@@ -26,6 +26,7 @@ interface MarkdownBodyProps {
   /** Identifies the message holding this markdown, so local media URLs differ across messages. */
   mediaVersion?: string | number;
   cwd?: string;
+  sessionId?: string;
   onOpenFile?: (filePath: string, target?: FileLinkTarget) => void;
   /** A document reader's own links: relative paths and `#headings` stay in the reader. */
   onNavigateLink?: (href: string) => void;
@@ -40,17 +41,23 @@ function MarkdownImage({
   alt,
   cwd,
   mediaVersion,
+  sessionId,
   ...props
-}: ComponentProps<"img"> & ExtraProps & { cwd?: string; mediaVersion?: string | number }) {
+}: ComponentProps<"img"> & ExtraProps & { cwd?: string; mediaVersion?: string | number; sessionId?: string }) {
   const insideLink = useContext(MarkdownLinkContext);
   delete props.node;
   const href = typeof src === "string" ? src : undefined;
   const filePath = href ? resolveLocalFileHref(href, cwd) : null;
-  // SSH previews are text-only. A relative or absolute media link in a
-  // remote transcript must not start a separate, unbound local file read.
-  if (filePath && (isRemoteIoPath(filePath) || (cwd && isRemoteIoPath(cwd)))) return <>{alt}</>;
+  const remoteContext = Boolean(filePath && (isRemoteIoPath(filePath) || isRemoteArtifactFile(filePath, cwd)
+    || (cwd && isRemoteIoPath(cwd))));
+  // A remote transcript without its session binding must not start a local read.
+  if (remoteContext && !sessionId) return <>{alt}</>;
+  const query = new URLSearchParams({ type: "read" });
+  if (sessionId) query.set("sessionId", sessionId);
+  if (remoteContext) query.set("remote", "1");
+  if (mediaVersion !== undefined && mediaVersion !== "") query.set("v", String(mediaVersion));
   const mediaSrc = filePath
-    ? `/api/files/${encodeFilePathForApi(filePath)}?type=read${mediaVersion === undefined || mediaVersion === "" ? "" : `&v=${encodeURIComponent(String(mediaVersion))}`}`
+    ? `/api/files/${encodeFilePathForApi(filePath)}?${query.toString()}`
     : href;
   // `![](take.wav)` is how a model shows a sound or clip it made, and an <img>
   // cannot play it. The file API already streams both with range requests.
@@ -164,7 +171,7 @@ function renderFence(lang: string, code: string, isStreaming: boolean | undefine
   return <CodeBlock code={code} lang={lang} isStreaming={isStreaming} />;
 }
 
-export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, mediaVersion, cwd, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout }: MarkdownBodyProps) {
+export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, mediaVersion, cwd, sessionId, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout }: MarkdownBodyProps) {
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
   // A streaming reply grows by a few characters per chunk; parsing all of it
   // each time made a long reply quadratic. Its finished blocks keep their
@@ -248,7 +255,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       );
     },
     img(props) {
-      return <MarkdownImage cwd={cwd} mediaVersion={mediaVersion} {...props} />;
+      return <MarkdownImage cwd={cwd} mediaVersion={mediaVersion} sessionId={sessionId} {...props} />;
     },
     ol({ node, start, style, ...props }) {
       // An outside marker wider than the list's start padding is clipped by
@@ -272,7 +279,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
         </div>
       );
     },
-  }), [cwd, isStreaming, mediaVersion, onOpenFile, onNavigateLink]);
+  }), [cwd, isStreaming, mediaVersion, onOpenFile, onNavigateLink, sessionId]);
 
   return (
     <div className={["markdown-body", "markdown-bidi", className].filter(Boolean).join(" ")}>

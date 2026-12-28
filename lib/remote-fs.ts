@@ -5,7 +5,7 @@ import { hasParentDirectorySegment } from "./path-security";
 import { samePath } from "./paths";
 import { isRemoteStoragePath, remoteStorageRoot } from "./remote-storage";
 import {
-  buildRemoteWorkspaceKey, parseSshCommand, quotePosixShellArg, readRemoteWorkspaceSidecar,
+  buildRemoteWorkspaceKey, normalizePosixPath, parseSshCommand, quotePosixShellArg, readRemoteWorkspaceSidecar,
   remoteAnchorDir, runRemoteCommand, sameSshIdentity, type RemoteWorkspace, type ResolvedSshTarget,
 } from "./remote-workspace";
 import { getSessionEntries, listAllSessions, readSessionHeader } from "./session-reader";
@@ -84,23 +84,12 @@ function transientWorkspace(id: string, anchor: string) {
   return checkedBinding(manager.getEntries(), live.remote);
 }
 
-/** Only a genuinely local request returns null. The client supplies a virtual
- * path, never the SSH destination. A saved, server-derived anchor is its own
- * remote grant, NOT a local file root (even before the first session exists). */
-export async function resolveRemoteFile(localPath: string, sessionId?: string | null): Promise<RemoteFsTarget | null> {
-  const source = sessionId == null ? undefined : await catalogueSource(sessionId);
-  if (!isRemoteStoragePath(localPath)) {
-    if (sessionId != null && (!source || source.remoteWorkspace
-      || source.projectKey?.startsWith("remote:") || isRemoteStoragePath(source.cwd))) {
-      throw new RemoteIoError();
-    }
-    return null;
-  }
-  if (hasParentDirectorySegment(localPath) || localPath.includes("\0")) throw new RemoteIoError();
+async function boundRemoteAtAnchor(
+  anchor: string, source: SessionInfo | undefined, sessionId?: string | null,
+): Promise<{ target: ResolvedSshTarget; remote: RemoteWorkspace }> {
   const root = remoteStorageRoot();
-  const [hash, ...parts] = relative(root, resolve(localPath)).split(sep);
-  if (!/^[a-f0-9]{16}$/.test(hash) || parts.some((p) => p.includes("\\"))) throw new RemoteIoError();
-  const anchor = join(root, hash);
+  const [hash, ...rest] = relative(root, resolve(anchor)).split(sep);
+  if (!/^[a-f0-9]{16}$/.test(hash) || rest.length || rest.some((p) => p.includes("\\"))) throw new RemoteIoError();
   // A workspace key does not encode the SSH identity file. A later picker
   // choice can replace the sidecar without changing the anchor. A request
   // naming an existing conversation must not silently adopt that change.
@@ -125,11 +114,56 @@ export async function resolveRemoteFile(localPath: string, sessionId?: string | 
       || buildRemoteWorkspaceKey(target.host, target.port, target.username, remote.cwd) !== remote.workspaceKey) {
       throw new RemoteIoError();
     }
-    const remotePath = parts.length ? `${remote.cwd.replace(/\/+$/, "")}/${parts.join("/")}` : remote.cwd;
-    return { target, remotePath };
+    return { target, remote };
   } catch {
     throw new RemoteIoError();
   }
+}
+
+async function resolveAbsoluteRemoteFile(
+  localPath: string, sessionId: string, source: SessionInfo | undefined,
+): Promise<RemoteFsTarget> {
+  if (!localPath.startsWith("/") || localPath.startsWith("//") || localPath.includes("\\") || localPath.includes("\0")
+    || hasParentDirectorySegment(localPath) || localPath.split("/").some((p) => p === "." || p === "..")) {
+    throw new RemoteIoError();
+  }
+  const normalized = normalizePosixPath(localPath);
+  let anchor = source && isRemoteStoragePath(source.cwd) ? source.cwd : undefined;
+  if (!anchor) {
+    const live = globalThis.__piSessions?.get(sessionId);
+    if (!live?.isAlive() || !live.remote || !live.cwd || !isRemoteStoragePath(live.cwd)) throw new RemoteIoError();
+    anchor = live.cwd;
+  }
+  const { target, remote } = await boundRemoteAtAnchor(anchor, source, sessionId);
+  const cwd = remote.cwd.replace(/\/+$/, "") || "/";
+  // A remote transcript may show artifacts in the model's sandbox folder or an
+  // absolute path inside its own workspace. Everything else stays anchor-only.
+  const allowed = normalized === remote.cwd || normalized.startsWith(`${cwd}/`)
+    || normalized === "/mnt/data" || normalized.startsWith("/mnt/data/");
+  if (!allowed) throw new RemoteIoError();
+  return { target, remotePath: normalized };
+}
+
+/** Only a genuinely local request returns null. The client supplies a virtual
+ * path, never the SSH destination. A saved, server-derived anchor is its own
+ * remote grant, NOT a local file root (even before the first session exists). */
+export async function resolveRemoteFile(localPath: string, sessionId?: string | null): Promise<RemoteFsTarget | null> {
+  const source = sessionId == null ? undefined : await catalogueSource(sessionId);
+  if (!isRemoteStoragePath(localPath)) {
+    if (sessionId != null && (!source || source.remoteWorkspace
+      || source.projectKey?.startsWith("remote:") || isRemoteStoragePath(source.cwd))) {
+      return resolveAbsoluteRemoteFile(localPath, sessionId, source);
+    }
+    return null;
+  }
+  if (hasParentDirectorySegment(localPath) || localPath.includes("\0")) throw new RemoteIoError();
+  const root = remoteStorageRoot();
+  const [hash, ...parts] = relative(root, resolve(localPath)).split(sep);
+  if (!/^[a-f0-9]{16}$/.test(hash) || parts.some((p) => p.includes("\\"))) throw new RemoteIoError();
+  const anchor = join(root, hash);
+  const { target, remote } = await boundRemoteAtAnchor(anchor, source, sessionId);
+  const remotePath = parts.length ? `${remote.cwd.replace(/\/+$/, "")}/${parts.join("/")}` : remote.cwd;
+  return { target, remotePath };
 }
 
 // One SSH call per listing or chunk. Walk with directory descriptors, never
@@ -245,4 +279,21 @@ export async function remoteReadBounded(target: ResolvedSshTarget, path: string,
 export async function remoteTextPreview({ target, remotePath }: RemoteFsTarget, offset: number, signal?: AbortSignal) {
   const { buffer, header, size } = await readRange(target, remotePath, offset, TEXT_PREVIEW_MAX_BYTES + 1, signal);
   return { ...decodeTextPreviewChunk(buffer, header, size, offset), size };
+}
+
+/** Read a bounded remote binary file in bounded SSH calls. Never follows a symlink. */
+export async function remoteReadBytes({ target, remotePath }: RemoteFsTarget, maxBytes: number, signal?: AbortSignal): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RemoteIoError(400, "Invalid remote file limit");
+  const stat = await remoteStat(target, remotePath, signal);
+  if (!stat) throw new RemoteIoError(404, "Not found");
+  if (!stat.isFile) throw new RemoteIoError(400, "Not a file");
+  if (stat.size > maxBytes) throw new RemoteIoError(413, "Remote file too large");
+  const chunks: Buffer[] = [];
+  for (let offset = 0; offset < stat.size;) {
+    const part = await readRange(target, remotePath, offset, Math.min(TEXT_PREVIEW_MAX_BYTES, stat.size - offset), signal);
+    if (part.size !== stat.size || part.buffer.length === 0) throw new RemoteIoError(409, "Remote file changed during read");
+    chunks.push(part.buffer);
+    offset += part.buffer.length;
+  }
+  return Buffer.concat(chunks, stat.size);
 }

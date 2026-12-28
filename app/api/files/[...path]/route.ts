@@ -20,7 +20,7 @@ import {
 } from "@/lib/file-types";
 import { resolveDirentIsDirectory } from "@/lib/file-dirent";
 import { getFileTreeHiddenReasons, isAlwaysHiddenEntry, isHiddenOutsideGit } from "@/lib/file-tree-visibility";
-import { remoteListDir, remoteStat, remoteTextPreview, RemoteIoError, resolveRemoteFile, type RemoteFsTarget } from "@/lib/remote-fs";
+import { remoteListDir, remoteReadBytes, remoteStat, remoteTextPreview, RemoteIoError, resolveRemoteFile, type RemoteFsTarget } from "@/lib/remote-fs";
 import { isRemoteStoragePath, resolvesToRemoteStorage } from "@/lib/remote-storage";
 import { isFilePathReferencedBySession } from "@/lib/session-file-references";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
@@ -70,6 +70,22 @@ function parseFileRequestType(value: string): FileRequestType | null {
   return FILE_REQUEST_TYPE_SET.has(value) ? (value as FileRequestType) : null;
 }
 
+function remoteBinaryResponse(filePath: string, mime: string, body: Buffer, asDownload: boolean): Response {
+  const headers: Record<string, string> = {
+    "Content-Type": mime,
+    "Content-Length": String(body.length),
+    "Cache-Control": "no-cache, no-transform",
+    "Content-Disposition": contentDisposition(asDownload ? "attachment" : "inline", path.basename(filePath), "download"),
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (mime === "image/svg+xml") {
+    headers["Content-Security-Policy"] =
+      `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`;
+    headers["Referrer-Policy"] = "no-referrer";
+  }
+  return new Response(new Uint8Array(body), { headers });
+}
+
 async function remoteGet(request: NextRequest, filePath: string, type: FileRequestType, remote: RemoteFsTarget) {
   const { target, remotePath } = remote;
   if (type === "list") {
@@ -91,7 +107,15 @@ async function remoteGet(request: NextRequest, filePath: string, type: FileReque
     if (!stat.isFile) throw new RemoteIoError(400, "Not a file");
     return NextResponse.json({ size: stat.size, language, mime: mime || "text/plain", previewKind: documentPreviewKind(filePath) });
   }
-  if (type !== "read" || mime) throw new RemoteIoError(501, "Only remote directories and text files are supported");
+  if (type === "download") {
+    const body = await remoteReadBytes(remote, IMAGE_PREVIEW_MAX_BYTES, request.signal);
+    return remoteBinaryResponse(filePath, mime || "application/octet-stream", body, true);
+  }
+  if (type === "read" && mime) {
+    const body = await remoteReadBytes(remote, IMAGE_PREVIEW_MAX_BYTES, request.signal);
+    return remoteBinaryResponse(filePath, mime, body, false);
+  }
+  if (type !== "read" || mime) throw new RemoteIoError(501, "Only remote directories, text files and bounded media are supported");
   const raw = request.nextUrl.searchParams.get("offset") ?? "0";
   if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new RemoteIoError(400, "Invalid text preview offset");
   const chunk = await remoteTextPreview(remote, Number(raw), request.signal);
@@ -237,8 +261,11 @@ export async function POST(
     if (request.nextUrl.searchParams.has("remote") || isRemoteStoragePath(filePath)) {
       return NextResponse.json({ error: "Remote files are read-only" }, { status: 403 });
     }
-    // The path is local. A supplied SSH session must still refuse the write.
-    if (sessionId) await resolveRemoteFile(filePath, sessionId);
+    // The path is local. A supplied SSH session must still refuse the write,
+    // including absolute sandbox or workspace artifacts resolved on the remote.
+    if (sessionId && await resolveRemoteFile(filePath, sessionId)) {
+      return NextResponse.json({ error: "Remote files are read-only" }, { status: 403 });
+    }
     const type = request.nextUrl.searchParams.get("type") ?? "upload";
     if (type === "allow-link") return await allowLinkedDirectory(request, segments);
     if (MANAGE_TYPES.has(type)) return await manageEntry(request, segments, type);

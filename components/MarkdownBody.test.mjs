@@ -34,6 +34,16 @@ test("SSH transcript media never reads the host or anchor without a binding", ()
   assert.match(html, /src="https:\/\/example.com\/a.png"/);
 });
 
+test("sandbox artifact images and links use the bound session for remote transcripts", () => {
+  const html = renderMarkdown("![chart](sandbox:/mnt/data/XT32_overall_think.png)\n\n[下载高清原图 PNG](sandbox:/mnt/data/XT32_overall_think.png)",
+    { cwd: "/agent/remote-workspaces/0123456789abcdef", sessionId: "sid-remote", mediaVersion: "entry-1" });
+  assert.match(html, /src="\/api\/files\/mnt\/data\/XT32_overall_think.png\?type=read&amp;sessionId=sid-remote&amp;remote=1&amp;v=entry-1"/);
+  assert.match(html, /href="file:\/\/\/mnt\/data\/XT32_overall_think.png"/);
+  assert.doesNotMatch(html, /sandbox:/);
+  const unbound = renderMarkdown("![chart](sandbox:/mnt/data/XT32_overall_think.png)", { cwd: "/agent/remote-workspaces/0123456789abcdef" });
+  assert.doesNotMatch(unbound, /\/api\/files\/|sandbox:/);
+});
+
 test("a document reader keeps local links in the page without an href", () => {
   const local = renderMarkdown("[relative](references/setup.md#config) [anchor](#config) [outside](../outside.md) [absolute](/etc/test.md) [attachment](image.png)", { onOpenFile: undefined, onNavigateLink() {} });
   assert.equal((local.match(/<a role="link" tabindex="0">/g) ?? []).length, 5);

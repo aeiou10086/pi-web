@@ -18,7 +18,7 @@ import {
   isImagePath,
   isVideoPath,
 } from "@/lib/file-types";
-import { isAnchoredFile, isRemoteIoPath } from "@/lib/remote-io-path";
+import { isAnchoredFile, isRemoteArtifactFile, isRemoteIoPath } from "@/lib/remote-io-path";
 import { getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
 import { fileVersion, fileVersionChanged } from "@/lib/file-version";
 import { injectSandboxedHtmlPolyfill } from "@/lib/html-sandbox-polyfill";
@@ -1137,18 +1137,19 @@ export function FileViewer({
   // connection each); the watch's `connected` on return re-reads the file if it
   // changed meanwhile.
   const pageHidden = usePageHiddenFor(HIDDEN_PAGE_GRACE_MS);
-  const remote = isRemoteIoPath(filePath);
-  if (cwd && isRemoteIoPath(cwd) && !isAnchoredFile(filePath, cwd)) {
+  const remoteArtifact = isRemoteArtifactFile(filePath, cwd);
+  const remote = isRemoteIoPath(filePath) || remoteArtifact;
+  if (cwd && isRemoteIoPath(cwd) && !isAnchoredFile(filePath, cwd) && !remoteArtifact) {
     return <div role="alert">Remote workspace access denied</div>;
   }
   const watchEnabled = watchRequested && !pageHidden && !remote;
-  if (!remote && isImagePath(filePath)) {
+  if (isImagePath(filePath)) {
     return <ImageViewer filePath={filePath} cwd={cwd} sourceSessionId={sourceSessionId} watchEnabled={watchEnabled} />;
   }
-  if (!remote && isAudioPath(filePath)) {
+  if (isAudioPath(filePath)) {
     return <AudioViewer filePath={filePath} cwd={cwd} sourceSessionId={sourceSessionId} watchEnabled={watchEnabled} />;
   }
-  if (!remote && isVideoPath(filePath)) {
+  if (isVideoPath(filePath)) {
     return <VideoViewer filePath={filePath} cwd={cwd} sourceSessionId={sourceSessionId} watchEnabled={watchEnabled} />;
   }
   if (!remote && isDocumentPreviewPath(filePath)) {
@@ -1198,7 +1199,7 @@ function TextFileViewer({
   const [error, setError] = useState<string | null>(null);
   // Remote tabs have neither a local Git diff nor a rendered document that
   // could request nested local assets. Keep source, line links and Load more.
-  const remote = isRemoteIoPath(filePath);
+  const remote = isRemoteIoPath(filePath) || isRemoteArtifactFile(filePath, cwd);
   const requestedInitialDisplayMode = remote ? "source" : resolveInitialFileDisplayMode(initialState, initialDisplayMode);
   const initialWrapLines = resolveInitialWrapLines(initialState, filePath);
   const initialScrollTop = initialState?.scrollTop ?? 0;
@@ -1986,7 +1987,7 @@ function TextFileViewer({
             )}
           </div>
 
-          {!remote && !isDeletedDiff && <DownloadLink filePath={filePath} sourceSessionId={sourceSessionId} />}
+          {!isDeletedDiff && <DownloadLink filePath={filePath} sourceSessionId={sourceSessionId} />}
         </div>
       </div>
 

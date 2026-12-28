@@ -216,7 +216,11 @@ export function resolveLocalFileLink(
   let candidateKind: "absolute" | "relative" | null = null;
   const sameOrigin = selfOrigin && /^https?:\/\//i.test(cleanHref);
   let decodedHref: string;
-  if (sameOrigin) {
+  if (/^sandbox:\/(?!\/)/i.test(cleanHref)) {
+    const artifact = cleanHref.slice("sandbox:".length);
+    if (!artifact.startsWith("/") || artifact.startsWith("//")) return null;
+    decodedHref = safeDecode(artifact);
+  } else if (sameOrigin) {
     try {
       const url = new URL(cleanHref);
       if (url.origin !== selfOrigin || url.username || url.password) return null;

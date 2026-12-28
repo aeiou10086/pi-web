@@ -94,6 +94,15 @@ test("streaming headers preserve counts and speed without showing empty metrics"
   assert.match(renderMessage(message, { isStreaming: true }), /Estimated token count while streaming/);
 });
 
+test("assistant sandbox images receive the session binding in chat", () => {
+  const message = { role: "assistant", provider: "test", model: "model", timestamp: 1, stopReason: "stop",
+    content: [{ type: "text", text: "![chart](sandbox:/mnt/data/chart.png)\n\n[下载原图](sandbox:/mnt/data/chart.png)" }] };
+  const html = renderMessage(message, { cwd: "/agent/remote-workspaces/0123456789abcdef", sessionId: "sid-remote", entryId: "entry-1", onOpenFile() {} });
+  assert.match(html, /src="\/api\/files\/mnt\/data\/chart.png\?type=read&amp;sessionId=sid-remote&amp;remote=1&amp;v=entry-1"/);
+  assert.match(html, /href="file:\/\/\/mnt\/data\/chart.png"/);
+  assert.doesNotMatch(html, /sandbox:/);
+});
+
 test("matches response model aliases and otherwise includes the provider", () => {
   const names = {
     "gateway:claude-sonnet-5": "Sonnet 5",

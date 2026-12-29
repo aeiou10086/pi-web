@@ -16,6 +16,7 @@ import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidate
 import { realPathOrResolved } from "./paths";
 import { confirmedSshRestoreSeed, nativeSshToolRouting, remoteSessionState, seedRemoteSession } from "./remote-session";
 import { remoteToolOptions } from "./remote-agent-tools";
+import { bindSshWorkspaceAuth } from "./ssh-workspace-auth";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { notifySessionComplete } from "./web-push";
 import { bindTaskCompletion } from "./task-completion";
@@ -949,6 +950,7 @@ export async function startRpcSession(
       ...(skillsBinding?.loaderOptions.extensionFactories ?? []),
     ];
     const eventBus = createEventBus();
+    bindSshWorkspaceAuth(eventBus, sessionManager, remote);
     const taskCompletion = bindTaskCompletion(eventBus);
     const webPlugins = new WebPluginHost(eventBus);
     // Before any wrapper exists: an extension's footer reads the git branch as it is created.

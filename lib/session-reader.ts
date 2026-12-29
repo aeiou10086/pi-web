@@ -9,7 +9,7 @@ import { isAbsolute, join, normalize as normalizePath, relative, resolve as reso
 import type { AgentMessage, SessionEntry, SessionHeader, SessionInfo, SessionContext, SourceImageContent } from "./types";
 import { normalizeToolCalls } from "./normalize";
 import { withoutMessageSignatures } from "./message-signatures";
-import { getThinkingPreview, getTurnAnchors, type TurnAnchorMessage } from "./message-display";
+import { getThinkingPreview, getTurnAnchors, isSubagentNotification, type TurnAnchorMessage } from "./message-display";
 import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
 import { skillExpansionToCommand } from "./slash-display";
@@ -816,8 +816,8 @@ function turnAnchorShape(entry: SessionEntry): TurnAnchorMessage | null {
 }
 
 /**
- * Turns on the branch above a page (`page[0]` is its oldest entry): the anchors
- * the chat would group by (#791), from getTurnAnchors() over the branch down to
+ * Minimap nodes above a page (`page[0]` is its oldest entry): chat anchors
+ * except subagent notifications (#791), from getTurnAnchors() over the branch down to
  * the page's end. The minimap numbers loaded turns from it, so a turn keeps its
  * number as older pages load. An anchor at the page's start that only the reply
  * above it makes one (an extension's message that opened a run) counts too:
@@ -836,11 +836,12 @@ function countTurnsBefore(entries: readonly SessionEntry[], page: readonly Sessi
   }
   above.reverse();
   const shown = page.map(turnAnchorShape).filter((shape): shape is TurnAnchorMessage => shape !== null);
-  const onBranch = getTurnAnchors([...above, ...shown]);
+  const branch = [...above, ...shown];
+  const onBranch = getTurnAnchors(branch);
   const onPage = getTurnAnchors(shown);
   let turns = 0;
   for (let idx = 0; idx < onBranch.length; idx++) {
-    if (onBranch[idx] && (idx < above.length || !onPage[idx - above.length])) turns++;
+    if (onBranch[idx] && !isSubagentNotification(branch[idx]) && (idx < above.length || !onPage[idx - above.length])) turns++;
   }
   return turns;
 }

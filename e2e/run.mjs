@@ -149,7 +149,13 @@ try {
     Object.assign(result.message, { toolCallId: `t${i}`, toolName: "bash", isError: false });
     compactedEntries.push(result);
   }
-  compactedEntries.push(message("answer", "result47", "assistant", [{ type: "text", text:
+  // These cards consume chat refs but neither opens a minimap node. The
+  // heading jump below must still resolve to the actual answer after both.
+  compactedEntries.push(
+    { type: "custom_message", id: "notice1", parentId: "result47", timestamp, customType: "pi-web:subagent-notification", content: "E2E child finished", display: true },
+    { type: "custom_message", id: "notice2", parentId: "notice1", timestamp, customType: "subagent-notification", content: "E2E second child finished", display: true },
+  );
+  compactedEntries.push(message("answer", "notice2", "assistant", [{ type: "text", text:
     "E2E compacted answer paragraph.\n\n".repeat(20)
     + "## E2E compacted heading\n\n"
     + "E2E compacted answer paragraph.\n\n".repeat(20),
@@ -574,6 +580,9 @@ try {
       await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
       const preview = page.locator("[data-minimap-preview-box]");
       await preview.getByRole("button", { name: "E2E compaction anchor", exact: true }).waitFor();
+      assert.equal(await page.locator("[data-minimap-node-index]").count(), 1);
+      assert.equal(await preview.locator("[data-minimap-preview-user]").count(), 1);
+      assert.doesNotMatch(await preview.innerText(), /child finished|subagent-notification/);
       await preview.getByRole("button", { name: "E2E compacted heading", exact: true }).click();
       await page.waitForFunction(() => {
         const heading = document.querySelector("[data-entry-id='answer'] h2");

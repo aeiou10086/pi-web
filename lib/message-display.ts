@@ -81,6 +81,12 @@ export interface TurnAnchorMessage {
   stopReason?: string;
 }
 
+/** Subagent follow-ups split the transcript, but are not minimap destinations. */
+export function isSubagentNotification(message: TurnAnchorMessage): boolean {
+  return message.role === "custom" && (message.customType === "pi-web:subagent-notification"
+    || message.customType === "subagent-notification");
+}
+
 /**
  * The turn anchors that need no context: a user message, the compaction summary,
  * and a background subagent completion, pi-web's own and @tintinweb/pi-subagents'
@@ -92,8 +98,7 @@ export function isMessageGroupAnchor(message: TurnAnchorMessage): boolean {
   return message.role === "user"
     || (message.role === "custom" && !isHiddenCustomMessage(message) && (
       message.customType === "compaction"
-      || message.customType === "pi-web:subagent-notification"
-      || message.customType === "subagent-notification"
+      || isSubagentNotification(message)
     ));
 }
 

@@ -26,10 +26,11 @@ import {
   countToolCallBlocks,
   getDisplayableAssistantBlocks,
   getTurnAnchors,
+  findFinalAssistantIndex,
   hasAssistantAnswer,
   hasTurnRef,
   isHiddenCustomMessage,
-  splitFinalAssistantBlocks,
+  isSubagentNotification,
   liveOutputPreview,
   LIVE_OUTPUT_PREVIEW_LINES,
   sumCost,
@@ -213,23 +214,6 @@ function NewSessionUpdateLink({
       </a>
     </>
   );
-}
-
-function hasFinalAssistantAnswer(message: AgentMessage): boolean {
-  if (message.role !== "assistant") return false;
-  return splitFinalAssistantBlocks(message as AssistantMessage).answerBlocks.some((block) => (
-    block.type === "image" || (block.type === "text" && block.text.trim().length > 0)
-  ));
-}
-
-function findFinalAssistantIndex(messages: AgentMessage[], userIdx: number, endIdx: number): number {
-  for (let candidateIdx = endIdx - 1; candidateIdx > userIdx; candidateIdx--) {
-    if (hasFinalAssistantAnswer(messages[candidateIdx])) return candidateIdx;
-  }
-  for (let candidateIdx = endIdx - 1; candidateIdx > userIdx; candidateIdx--) {
-    if (messages[candidateIdx]?.role === "assistant") return candidateIdx;
-  }
-  return -1;
 }
 
 function getUserInputText(message: AgentMessage): string | null {
@@ -1311,12 +1295,22 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 let processRefIdx: number | undefined;
                 let revealProcess = false;
 
-                for (let processIdx = userIdx + 1; processIdx <= finalAssistantIdx; processIdx++) {
+                for (let processIdx = userIdx + 1; processIdx < endIdx; processIdx++) {
                   const processMessage = messages[processIdx];
+                  // Late reports are still process, not another visible prompt.
+                  // Other trailing custom/command cards retain their placement.
+                  if (processIdx > finalAssistantIdx && !isSubagentNotification(processMessage)) continue;
                   if (processMessage.role === "custom") {
                     // Not counted either: a turn whose only extra is a hidden message has no process details.
                     if (isHiddenCustomMessage(processMessage)) continue;
                     revealProcess ||= Boolean(pendingSearchScroll && pendingSearchScroll.entryId === entryIds[processIdx]);
+                    processMessageCount += 1;
+                    processViews.push(renderMessage(processIdx, { attachRef: false, keyPrefix: "process" }));
+                    continue;
+                  }
+                  if (processMessage.role === "bashExecution") {
+                    // A user ! command can precede the parent's notification
+                    // follow-up. Preserve its card when both replies fold together.
                     processMessageCount += 1;
                     processViews.push(renderMessage(processIdx, { attachRef: false, keyPrefix: "process" }));
                     continue;
@@ -1349,7 +1343,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 else if (processViews.length > 0) {
                   const answered = collapsesProcessDetails(finalAnswerMessage);
                   // The steps inside the fold: the final message's own notices and usage go under its answer.
-                  const foldedMessages = messages.slice(userIdx + 1, finalAnswerMessage ? finalAssistantIdx : finalAssistantIdx + 1);
+                  const foldedMessages = messages.slice(userIdx + 1, endIdx).filter((message, offset) => {
+                    const messageIdx = userIdx + 1 + offset;
+                    return messageIdx < finalAssistantIdx || (!finalAnswerMessage && messageIdx === finalAssistantIdx)
+                      || (messageIdx > finalAssistantIdx && isSubagentNotification(message));
+                  });
                   rendered.push(
                     <div
                       key={`process-group-${messageKeys[groupStartIdx]}`}
@@ -1389,7 +1387,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   }));
                 }
                 for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {
-                  rendered.push(renderMessage(renderIdx));
+                  if (!isSubagentNotification(messages[renderIdx])) rendered.push(renderMessage(renderIdx));
                 }
                 idx = endIdx;
               }

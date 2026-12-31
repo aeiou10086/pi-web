@@ -7,7 +7,7 @@ import {
   markdownRemarkPlugins,
   normalizeDisplayMath,
 } from "@/lib/markdown";
-import { hasTurnRef, isHiddenCustomMessage, isSubagentNotification, splitFinalAssistantBlocks } from "@/lib/message-display";
+import { findFinalAssistantIndex, hasTurnRef, isHiddenCustomMessage, isSubagentNotification, splitFinalAssistantBlocks } from "@/lib/message-display";
 import { loadMinimapPreviewLocked, saveMinimapPreviewLocked } from "@/lib/minimap-preview-lock";
 import type { AgentMessage, AssistantMessage, CustomMessage, TextContent, UserMessage } from "@/lib/types";
 import { useI18n } from "@/hooks/useI18n";
@@ -356,6 +356,13 @@ export const ChatMinimap = memo(function ChatMinimap({
       const allMessages: (AgentMessage | Partial<AgentMessage>)[] = streamingMessage
         ? [...messagesRef.current, streamingMessage]
         : messagesRef.current;
+      const finalAssistantIndices = new Set<number>();
+      for (let start = 0; start < allMessages.length;) {
+        let end = start + 1;
+        while (end < allMessages.length && !turnAnchorsRef.current[end]) end += 1;
+        finalAssistantIndices.add(findFinalAssistantIndex(allMessages, start - 1, end));
+        start = end;
+      }
       for (const [messageIdx, message] of allMessages.entries()) {
         // The streaming reply, past `messages`, is never an anchor.
         const isAnchor = turnAnchorsRef.current[messageIdx] === true;
@@ -390,6 +397,10 @@ export const ChatMinimap = memo(function ChatMinimap({
           currentTurn.scrollTop = element.getBoundingClientRect().top - containerRect.top + scrollEl.scrollTop;
         }
         currentTurn.toolCount += countToolCalls(message);
+        // ChatWindow exposes only the last assistant reply outside Process
+        // details. Earlier answers (including notification follow-ups) have no
+        // mounted headings while folded, so they are not navigation targets.
+        if (!finalAssistantIndices.has(messageIdx)) continue;
         const answerMarkdown = getAssistantAnswerMarkdown(message);
         if (answerMarkdown) {
           currentTurn.assistantPreviews.push({

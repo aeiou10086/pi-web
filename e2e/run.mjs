@@ -48,6 +48,7 @@ const LONG = "e2e-long-session";
 const BRANCH = "e2e-branch-session";
 const RICH = "e2e-rich-session";
 const COMPACTED = "e2e-compacted-session";
+const CHILD_PROCESS = "e2e-child-process-session";
 const APPEND = "e2e-external-append-session";
 const CODE_BACKGROUND = "e2e-code-background";
 const text = (i) => `E2E message ${String(i).padStart(4, "0")}`;
@@ -149,7 +150,7 @@ try {
     Object.assign(result.message, { toolCallId: `t${i}`, toolName: "bash", isError: false });
     compactedEntries.push(result);
   }
-  // These cards consume chat refs but neither opens a minimap node. The
+  // Child reports are process, never prompt anchors or minimap nodes. The
   // heading jump below must still resolve to the actual answer after both.
   compactedEntries.push(
     { type: "custom_message", id: "notice1", parentId: "result47", timestamp, customType: "pi-web:subagent-notification", content: "E2E child finished", display: true },
@@ -160,7 +161,23 @@ try {
     + "## E2E compacted heading\n\n"
     + "E2E compacted answer paragraph.\n\n".repeat(20),
   }]));
+  compactedEntries.push(
+    { type: "custom_message", id: "notice3", parentId: "answer", timestamp, customType: "pi-web:subagent-notification", content: "E2E late child finished", display: true },
+    { type: "custom_message", id: "notice4", parentId: "notice3", timestamp, customType: "subagent-notification", content: "E2E hidden late child finished", display: false },
+  );
   writeSession(COMPACTED, compactedEntries);
+  const childOldAnswer = message("child-old", "child-user", "assistant", "## E2E old child heading\n\nEarlier answer.");
+  childOldAnswer.message.stopReason = "stop";
+  const childFinal = message("child-final", "child-report", "assistant", "## E2E child final heading\n\n" + "E2E child final paragraph.\n\n".repeat(80));
+  childFinal.message.stopReason = "stop";
+  writeSession(CHILD_PROCESS, [
+    message("child-user", null, "user", "E2E child process prompt"),
+    childOldAnswer,
+    { type: "message", id: "child-bash", parentId: "child-old", timestamp, message: { role: "bashExecution", command: "echo E2E child bash", output: "E2E child bash output", exitCode: 0, excludeFromContext: false } },
+    { type: "custom_message", id: "child-report", parentId: "child-bash", timestamp, customType: "pi-web:subagent-notification", content: "E2E child process report", display: true },
+    childFinal,
+    { type: "custom_message", id: "child-late", parentId: "child-final", timestamp, customType: "subagent-notification", content: "E2E child process late report", display: true },
+  ]);
   writeSession(APPEND, [
     message("root", null, "user", "E2E wrapper root"),
     message("reply", "root", "assistant", "E2E wrapper reply"),
@@ -569,9 +586,56 @@ try {
     await page.getByText("echo E2E tool output", { exact: true }).waitFor();
     await page.getByRole("button", { name: /bash.*echo E2E tool output/ }).click();
     await page.getByText("E2E tool output", { exact: true }).waitFor();
+    await page.goto(`${base}/?session=${CHILD_PROCESS}`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { name: "E2E child final heading", exact: true }).waitFor();
+    const parentProcess = page.getByRole("button", { name: /^Process details/ });
+    assert.equal(await parentProcess.count(), 1);
+    assert.equal(await parentProcess.getAttribute("aria-expanded"), "false");
+    assert.equal(await page.getByRole("heading", { name: "E2E old child heading", exact: true }).count(), 0);
+    for (const text of ["E2E child process report", "E2E child process late report", "E2E child bash output"]) {
+      assert.equal(await page.getByText(text, { exact: true }).count(), 0);
+    }
+    if (viewport.width > 600) {
+      const parentNode = page.locator("[data-minimap-node-index='0']");
+      await parentNode.waitFor();
+      const parentRect = await parentNode.boundingBox();
+      assert.ok(parentRect);
+      await page.mouse.move(parentRect.x + parentRect.width / 2, parentRect.y + parentRect.height / 2);
+      const childPreview = page.locator("[data-minimap-preview-box]");
+      await childPreview.getByRole("button", { name: "E2E child final heading", exact: true }).waitFor();
+      assert.equal(await childPreview.getByRole("button", { name: "E2E old child heading", exact: true }).count(), 0);
+      await childPreview.getByRole("button", { name: "E2E child final heading", exact: true }).click();
+      await page.waitForFunction(() => {
+        const heading = [...document.querySelectorAll("h2")].find((el) => el.textContent === "E2E child final heading");
+        return heading && heading.getBoundingClientRect().top > 0 && heading.getBoundingClientRect().top < 500;
+      });
+    }
+    await parentProcess.click();
+    await page.getByRole("heading", { name: "E2E old child heading", exact: true }).waitFor();
+    await parentProcess.locator("..").getByRole("button", { name: /bash.*echo E2E child bash/ }).click();
+    for (const text of ["E2E child process report", "E2E child process late report", "E2E child bash output"]) {
+      await parentProcess.locator("..").getByText(text, { exact: true }).waitFor();
+      assert.equal(await page.getByText(text, { exact: true }).count(), 1);
+    }
+    await parentProcess.click();
+    console.log(`PASS: ${viewport.width}px child reports and ! command fold once; only the final answer is a minimap target`);
     await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
     const heading = page.getByRole("heading", { name: "E2E compacted heading", exact: true });
     await heading.waitFor({ state: "attached" });
+    const childProcess = page.getByRole("button", { name: /^Process details/ });
+    assert.equal(await childProcess.count(), 1, "Child reports must not split the process fold");
+    assert.equal(await childProcess.getAttribute("aria-expanded"), "false");
+    for (const text of ["E2E child finished", "E2E second child finished", "E2E late child finished", "E2E hidden late child finished"]) {
+      assert.equal(await page.getByText(text, { exact: true }).count(), 0, "Reports stay inside the closed process fold");
+    }
+    await childProcess.click();
+    for (const text of ["E2E child finished", "E2E second child finished", "E2E late child finished"]) {
+      await childProcess.locator("..").getByText(text, { exact: true }).waitFor();
+      assert.equal(await page.getByText(text, { exact: true }).count(), 1, "Report renders only once in the transcript");
+    }
+    assert.equal(await page.getByText("E2E hidden late child finished", { exact: true }).count(), 0);
+    assert.equal(await heading.count(), 1);
+    await childProcess.click();
     if (viewport.width > 600) {
       const node = page.locator("[data-minimap-node-index='0']");
       await node.waitFor();
@@ -660,7 +724,40 @@ try {
         await page.unroute(agentRoute);
       }
       console.log("PASS: session reading offsets, collapsed process details, and cancelled branch restoration");
-      await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
+      await page.goto(`${base}/?session=${CHILD_PROCESS}`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { name: "E2E child final heading", exact: true }).waitFor();
+    const parentProcess = page.getByRole("button", { name: /^Process details/ });
+    assert.equal(await parentProcess.count(), 1);
+    assert.equal(await parentProcess.getAttribute("aria-expanded"), "false");
+    assert.equal(await page.getByRole("heading", { name: "E2E old child heading", exact: true }).count(), 0);
+    for (const text of ["E2E child process report", "E2E child process late report", "E2E child bash output"]) {
+      assert.equal(await page.getByText(text, { exact: true }).count(), 0);
+    }
+    if (viewport.width > 600) {
+      const parentNode = page.locator("[data-minimap-node-index='0']");
+      await parentNode.waitFor();
+      const parentRect = await parentNode.boundingBox();
+      assert.ok(parentRect);
+      await page.mouse.move(parentRect.x + parentRect.width / 2, parentRect.y + parentRect.height / 2);
+      const childPreview = page.locator("[data-minimap-preview-box]");
+      await childPreview.getByRole("button", { name: "E2E child final heading", exact: true }).waitFor();
+      assert.equal(await childPreview.getByRole("button", { name: "E2E old child heading", exact: true }).count(), 0);
+      await childPreview.getByRole("button", { name: "E2E child final heading", exact: true }).click();
+      await page.waitForFunction(() => {
+        const heading = [...document.querySelectorAll("h2")].find((el) => el.textContent === "E2E child final heading");
+        return heading && heading.getBoundingClientRect().top > 0 && heading.getBoundingClientRect().top < 500;
+      });
+    }
+    await parentProcess.click();
+    await page.getByRole("heading", { name: "E2E old child heading", exact: true }).waitFor();
+    await parentProcess.locator("..").getByRole("button", { name: /bash.*echo E2E child bash/ }).click();
+    for (const text of ["E2E child process report", "E2E child process late report", "E2E child bash output"]) {
+      await parentProcess.locator("..").getByText(text, { exact: true }).waitFor();
+      assert.equal(await page.getByText(text, { exact: true }).count(), 1);
+    }
+    await parentProcess.click();
+    console.log(`PASS: ${viewport.width}px child reports and ! command fold once; only the final answer is a minimap target`);
+    await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
       await heading.waitFor({ state: "visible" });
     }
     await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });

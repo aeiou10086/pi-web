@@ -81,25 +81,22 @@ export interface TurnAnchorMessage {
   stopReason?: string;
 }
 
-/** Subagent follow-ups split the transcript, but are not minimap destinations. */
+/** Subagent reports are process messages, never user prompts or turn boundaries. */
 export function isSubagentNotification(message: TurnAnchorMessage): boolean {
   return message.role === "custom" && (message.customType === "pi-web:subagent-notification"
     || message.customType === "subagent-notification");
 }
 
 /**
- * The turn anchors that need no context: a user message, the compaction summary,
- * and a background subagent completion, pi-web's own and @tintinweb/pi-subagents'
- * (a follow-up that triggers a turn; pi-web's is steered into a parent's running
- * run, where it opens a turn as a user's steer does). getTurnAnchors() adds the extension
- * messages that started a run of their own, which only the order shows.
+ * The turn anchors that need no context: a user message and the compaction summary.
+ * Subagent completions stay in the parent's process, including reports that arrive
+ * after an answer. getTurnAnchors() adds other extension messages that started a
+ * run of their own, which only the order shows.
  */
 export function isMessageGroupAnchor(message: TurnAnchorMessage): boolean {
   return message.role === "user"
-    || (message.role === "custom" && !isHiddenCustomMessage(message) && (
-      message.customType === "compaction"
-      || isSubagentNotification(message)
-    ));
+    || (message.role === "custom" && !isHiddenCustomMessage(message)
+      && message.customType === "compaction");
 }
 
 /** A reply its run ended on: a later reply came from a new run. */
@@ -125,7 +122,8 @@ function isConversationMessage(message: TurnAnchorMessage): boolean {
  * after the last shown message stays above the anchor, which is then the
  * hidden message after it: between a turn's anchor and its answer the chat
  * renders only replies and custom messages, so the command's card would be
- * gone. A stretch holding an anchor of its own is left as it is.
+ * gone. A stretch holding an anchor of its own is left as it is. Subagent
+ * notifications are never eligible, shown or hidden, even after a terminal reply.
  *
  * `openTail`: a run is under way, so a stretch at the end opens the turn it
  * answers. The server counts turns with the same function (`countTurnsBefore()`).
@@ -147,6 +145,9 @@ export function getTurnAnchors(
     if (answered && endsRun(messages[start - 1]) && !anchors.slice(start, end).includes(true)) {
       let anchor = -1;
       for (let idx = end - 1; idx >= start; idx--) {
+        // Never infer a new turn from a report either: it may arrive after a
+        // completed reply or while the parent is awaiting another child.
+        if (isSubagentNotification(messages[idx])) continue;
         if (messages[idx].role !== "custom") {
           // A `!` command: a hidden message below it opens the turn, so its card stays shown.
           if (anchor !== -1) break;
@@ -281,4 +282,22 @@ export function sumCost(messages: readonly AgentMessage[]): number | undefined {
     if (typeof cost === "number" && Number.isFinite(cost) && cost > 0) total += cost;
   }
   return total > 0 ? total : undefined;
+}
+
+/** Chat and minimap must pick the same visible final answer, even with an empty error tail. */
+export function hasFinalAssistantAnswer(message: AgentMessage | Partial<AgentMessage>): boolean {
+  if (message.role !== "assistant") return false;
+  return splitFinalAssistantBlocks(message as AssistantMessage).answerBlocks.some((block) => (
+    block.type === "image" || (block.type === "text" && block.text.trim().length > 0)
+  ));
+}
+
+export function findFinalAssistantIndex(messages: readonly (AgentMessage | Partial<AgentMessage>)[], userIdx: number, endIdx: number): number {
+  for (let candidateIdx = endIdx - 1; candidateIdx > userIdx; candidateIdx--) {
+    if (hasFinalAssistantAnswer(messages[candidateIdx])) return candidateIdx;
+  }
+  for (let candidateIdx = endIdx - 1; candidateIdx > userIdx; candidateIdx--) {
+    if (messages[candidateIdx]?.role === "assistant") return candidateIdx;
+  }
+  return -1;
 }

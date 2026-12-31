@@ -63,6 +63,9 @@ export function stripEncryptedReasoningItems(params) {
 
 apply([{
   file: 'api/openai-responses.js',
-  images: [['14abe6fe44bc6b40268c44c6d7372ae46bb23662db95be8b28d3d0cb905636dd', '4ab1a1762a480bc37942511c711c9340aa0db4d46ed1bde47c00ba98e7b00623']],
+  images: [
+    ['14abe6fe44bc6b40268c44c6d7372ae46bb23662db95be8b28d3d0cb905636dd', '4ab1a1762a480bc37942511c711c9340aa0db4d46ed1bde47c00ba98e7b00623'],
+    ['0df1385116668f9633fcb74717c0ae758279e22eee81a5153f543032539df49c', '3ab2b07c76a1ca32c57db0ad6d4e9032fd84e9291bda9065455a84897dacafe0'],
+  ],
   transform: text => replaceOnce(text, request, replacement) + helpers,
 }, provider, shared, errorBody]);

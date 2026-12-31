@@ -12,14 +12,14 @@ if (root !== process.cwd() || root !== realpathSync(root) || process.env.PIWEB_R
 }
 const scope = 'node_modules/@earendil-works';
 const modules = {
-  'pi-ai': ['api/openai-completions', 'api/openai-responses', 'api/openai-responses-shared',
+  'pi-ai': ['api/azure-openai-responses', 'api/openai-completions', 'api/openai-prompt-cache', 'api/openai-responses', 'api/openai-responses-shared',
     'utils/error-body', 'utils/openrouter-finish-reason', 'utils/provider-retry', 'utils/retry'],
   'pi-agent-core': ['agent-loop'],
   'pi-coding-agent': ['core/agent-session', 'core/compaction/compaction', 'core/compaction/branch-summarization', 'core/extensions/loader'],
 };
 const patches = ['encrypted-retry', 'retry-stream-ended', 'encrypted-content-strip', 'chat-finish-error',
   'stop-turn-boundary', 'compaction-reasoning', 'compaction-fallback', 'rate-limit',
-  'content-filter-retry', 'pool-quota-retry', 'ssh-identity'].map(name => `apply-pi-${name}.mjs`);
+  'content-filter-retry', 'pool-quota-retry', 'prompt-cache-key', 'ssh-identity'].map(name => `apply-pi-${name}.mjs`);
 const files = Object.entries(modules).flatMap(([pkg, names]) => ['package.json', ...names.map(name => `dist/${name}.js`)]
   .map(file => `${scope}/${pkg}/${file}`));
 function local(path) {

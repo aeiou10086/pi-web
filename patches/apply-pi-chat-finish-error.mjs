@@ -4,7 +4,10 @@ import { apply, errorBody, pin, replaceOnce, retry } from './pi-patch.mjs';
 const native = pin('utils/openrouter-finish-reason.js', '22b107a975b0cf0694a065b3de6da067fa7c939b4104551084026d748c4f9360');
 const chat = {
   file: 'api/openai-completions.js',
-  images: [['528d9347477e0362545abf35a84a59bb8f5e74d3627011564f77b67f28c12a1c', 'be62b377420fe8fec2fe30065ec492ff6ce2f78cc2a65faec0178596cee78da6']],
+  images: [
+    ['528d9347477e0362545abf35a84a59bb8f5e74d3627011564f77b67f28c12a1c', 'be62b377420fe8fec2fe30065ec492ff6ce2f78cc2a65faec0178596cee78da6'],
+    ['dacddcc2217bb17bd04469ccb782a23526f472dbda8a6a665cf1ddcf0da6a9b7', '50fefa0481a21460a1a807c40b1b611d579c69fb50646ece7ccc28015014d51e'],
+  ],
   transform(text) {
     text = replaceOnce(text, 'let hasFinishReason = false;', `let hasFinishReason = false;
             let choiceErrorHint;`);

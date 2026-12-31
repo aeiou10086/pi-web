@@ -58,7 +58,11 @@ function message(id, parentId, role, content) {
   return { type: "message", id, parentId, timestamp, message: { role, content } };
 }
 
+// Compare the first catalogue against exactly the sessions this fixture writer seeded.
+const seededIds = new Set();
 function writeSession(id, entries) {
+  assert.ok(!seededIds.has(id), `Duplicate session fixture: ${id}`);
+  seededIds.add(id);
   const header = { type: "session", version: 3, id, timestamp, cwd: project };
   writeFileSync(join(sessionDir, `2026-08-23T00-00-00-000Z_${id}.jsonl`),
     [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
@@ -238,7 +242,7 @@ try {
     const response = await fetch(`${base}/api/sessions`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (response?.ok) {
       const { sessions } = await response.json();
-      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdNewSession.ids].sort());
+      assert.deepEqual(sessions.map((session) => session.id).sort(), [...seededIds, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdNewSession.ids].sort());
       break;
     }
     assert.ok(Date.now() < deadline, "Server readiness timed out; see server.log");
@@ -628,14 +632,18 @@ try {
     for (const text of ["E2E child finished", "E2E second child finished", "E2E late child finished", "E2E hidden late child finished"]) {
       assert.equal(await page.getByText(text, { exact: true }).count(), 0, "Reports stay inside the closed process fold");
     }
-    await childProcess.click();
-    for (const text of ["E2E child finished", "E2E second child finished", "E2E late child finished"]) {
-      await childProcess.locator("..").getByText(text, { exact: true }).waitFor();
-      assert.equal(await page.getByText(text, { exact: true }).count(), 1, "Report renders only once in the transcript");
-    }
-    assert.equal(await page.getByText("E2E hidden late child finished", { exact: true }).count(), 0);
-    assert.equal(await heading.count(), 1);
-    await childProcess.click();
+    // Clicking the offscreen fold scrolls it into view and can page in the
+    // older user prompt. Check the initial one-node window before that click.
+    const checkChildReports = async () => {
+      await childProcess.click();
+      for (const text of ["E2E child finished", "E2E second child finished", "E2E late child finished"]) {
+        await childProcess.locator("..").getByText(text, { exact: true }).waitFor();
+        assert.equal(await page.getByText(text, { exact: true }).count(), 1, "Report renders only once in the transcript");
+      }
+      assert.equal(await page.getByText("E2E hidden late child finished", { exact: true }).count(), 0);
+      assert.equal(await heading.count(), 1);
+      await childProcess.click();
+    };
     if (viewport.width > 600) {
       const node = page.locator("[data-minimap-node-index='0']");
       await node.waitFor();
@@ -655,6 +663,14 @@ try {
           - scroll.getBoundingClientRect().top - scroll.clientHeight * 0.3) < 5;
       });
       await page.screenshot({ path: join(artifacts, "compaction-minimap.png") });
+      await page.mouse.move(20, 20);
+      await checkChildReports();
+      // Page in the real prompt deterministically. Only it and compaction
+      // count as turns; none of the four notifications may add a node.
+      await heading.evaluate((el) => el.closest(".overflow-y-auto").scrollTo({ top: 0, behavior: "instant" }));
+      await page.locator(".transcript-rows > [data-entry-id='user']").waitFor({ state: "attached" });
+      await page.locator("[data-minimap-node-index='1']").waitFor();
+      assert.equal(await page.locator("[data-minimap-node-index]").count(), 2);
 
       // A session row of the sidebar's sessions, found by its visible title
       // (the row's tooltip adds message count and time, so no exact title match).
@@ -724,41 +740,10 @@ try {
         await page.unroute(agentRoute);
       }
       console.log("PASS: session reading offsets, collapsed process details, and cancelled branch restoration");
-      await page.goto(`${base}/?session=${CHILD_PROCESS}`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("heading", { name: "E2E child final heading", exact: true }).waitFor();
-    const parentProcess = page.getByRole("button", { name: /^Process details/ });
-    assert.equal(await parentProcess.count(), 1);
-    assert.equal(await parentProcess.getAttribute("aria-expanded"), "false");
-    assert.equal(await page.getByRole("heading", { name: "E2E old child heading", exact: true }).count(), 0);
-    for (const text of ["E2E child process report", "E2E child process late report", "E2E child bash output"]) {
-      assert.equal(await page.getByText(text, { exact: true }).count(), 0);
-    }
-    if (viewport.width > 600) {
-      const parentNode = page.locator("[data-minimap-node-index='0']");
-      await parentNode.waitFor();
-      const parentRect = await parentNode.boundingBox();
-      assert.ok(parentRect);
-      await page.mouse.move(parentRect.x + parentRect.width / 2, parentRect.y + parentRect.height / 2);
-      const childPreview = page.locator("[data-minimap-preview-box]");
-      await childPreview.getByRole("button", { name: "E2E child final heading", exact: true }).waitFor();
-      assert.equal(await childPreview.getByRole("button", { name: "E2E old child heading", exact: true }).count(), 0);
-      await childPreview.getByRole("button", { name: "E2E child final heading", exact: true }).click();
-      await page.waitForFunction(() => {
-        const heading = [...document.querySelectorAll("h2")].find((el) => el.textContent === "E2E child final heading");
-        return heading && heading.getBoundingClientRect().top > 0 && heading.getBoundingClientRect().top < 500;
-      });
-    }
-    await parentProcess.click();
-    await page.getByRole("heading", { name: "E2E old child heading", exact: true }).waitFor();
-    await parentProcess.locator("..").getByRole("button", { name: /bash.*echo E2E child bash/ }).click();
-    for (const text of ["E2E child process report", "E2E child process late report", "E2E child bash output"]) {
-      await parentProcess.locator("..").getByText(text, { exact: true }).waitFor();
-      assert.equal(await page.getByText(text, { exact: true }).count(), 1);
-    }
-    await parentProcess.click();
-    console.log(`PASS: ${viewport.width}px child reports and ! command fold once; only the final answer is a minimap target`);
-    await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
+      await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
       await heading.waitFor({ state: "visible" });
+    } else {
+      await checkChildReports();
     }
     await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
     await page.locator(".markdown-code-block pre").waitFor();

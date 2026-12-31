@@ -52,6 +52,8 @@ import { readSessionToolSelection } from "./session-tool-selection";
 import { ExtensionUiHost } from "./extension-ui-host";
 import { recordSessionClosed } from "./rpc-session-lifecycle";
 import { taskCompletionTitle } from "./task-completion-title";
+import { readWatchdogTicket, watchdogOutcome, watchdogRecorded } from "./watchdog-ticket";
+import { remoteFromEntries, remoteSessionOperations } from "./remote-session";
 
 // AgentSessionWrapper: one pi AgentSession as pi-web runs it (commands, events,
 // extension UI, idle shutdown). lib/rpc-manager.ts keeps the registry of live
@@ -1605,6 +1607,50 @@ export class AgentSessionWrapper {
         `[pi-web] ${replacement} succeeded, but source session shutdown failed:`,
         error instanceof Error ? error.message : error,
       );
+    }
+  }
+
+  /** The outbox, not the SDK's user queue, holds a busy session's notification.
+   * A retry always uses the same immutable ticket. Only a persisted custom
+   * entry acknowledges delivery, never the start of a model request. */
+  async wakeWatchdog(digest: string) {
+    const generation = this.stopGeneration;
+    const deferred = { status: "deferred", batchId: digest };
+    await this.waitForStateRead();
+    const release = await this.acquirePromptAdmission();
+    try {
+      const ticket = readWatchdogTicket(this.sessionId, digest);
+      const manager = this.inner.sessionManager;
+      const recorded = () => watchdogRecorded(manager.getEntries(), digest);
+      const ack = { status: "recorded", batchId: digest };
+      if (recorded()) {
+        if (this.isRunning()) return ack;
+        return { status: watchdogOutcome(manager.getBranch(), digest), batchId: digest };
+      }
+      if (!this.isAlive() || this.isRunning() || this.switchBlocked() || this.isChatOnly()
+        || this.activeMutatingCommands || this.arrivingPromptCount || this.sessionReplacement
+        || this.ui.pendingUiRequests.size || hasUnsettledSubagentRun(this.sessionId)
+        || this.stopGeneration !== generation || !this.inner.model || !existsSync(this.cwd)) return deferred;
+      const branch = manager.getBranch();
+      if (!this.remote || this.remote.workspaceKey !== ticket.workspace
+        || remoteFromEntries(branch)?.workspaceKey !== ticket.workspace) throw refusal("Watchdog workspace mismatch", 409);
+      remoteSessionOperations(this.remote, branch);
+      // The SDK marks the run active synchronously before its first await.
+      // Don't hold admission for a full run or make a user prompt wait for it.
+      this.resetIdleTimer();
+      let settled = false;
+      void this.inner.sendCustomMessage(ticket.message, { deliverAs: "followUp", triggerTurn: true }).then(
+        () => { settled = true; }, () => { settled = true; console.warn("[pi-web] watchdog run rejected"); },
+      );
+      // Release before polling for the SDK append (after message_end). An
+      // overlapping wake sees either isRunning() or the persisted batch id.
+      release();
+      for (let i = 0; i < 20 && !settled && !recorded(); i++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      return recorded() ? ack : deferred;
+    } finally {
+      release(); // Promise resolution is idempotent, including early refusal.
     }
   }
 

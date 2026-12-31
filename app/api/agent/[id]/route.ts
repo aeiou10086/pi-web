@@ -3,6 +3,7 @@ import { resolveSessionPath } from "@/lib/session-reader";
 import { startRpcSession, getRpcSession, restoreRpcSshWorkspace, setRpcSessionTools } from "@/lib/rpc-manager";
 import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
+import { readWatchdogTicket } from "@/lib/watchdog-ticket";
 import { errorMessage, httpErrorStatus, refusal } from "@/lib/errors";
 
 // POST /api/agent/[id] - Send a command to an existing session
@@ -27,6 +28,21 @@ export async function POST(
       throw refusal("toolNames must be an array of strings", 400);
     }
     const toolNames = requestedToolNames as string[] | undefined;
+
+    if (body.type === "watchdog_wake") {
+      // Validate before opening a cold session. No caller-selected tools,
+      // prompt text or workspace overrides on this command.
+      if (Object.keys(body).some(k => k !== "type" && k !== "batchId")) throw refusal("Invalid watchdog command", 400);
+      const ticket = readWatchdogTicket(id, body.batchId);
+      let target = getRpcSession(id);
+      if (!target?.isAlive()) {
+        const file = await resolveSessionPath(id);
+        if (!file) throw refusal("Session not found", 404);
+        target = (await startRpcSession(id, file, undefined)).session;
+      }
+      if (target.sessionId !== id) throw refusal("Watchdog session mismatch", 409);
+      return NextResponse.json({ success: true, data: await target.wakeWatchdog(ticket.digest) });
+    }
 
     if (body.type === "restore_ssh_workspace") {
       if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {

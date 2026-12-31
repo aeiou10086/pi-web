@@ -9,7 +9,7 @@ import { isAbsolute, join, normalize as normalizePath, relative, resolve as reso
 import type { AgentMessage, SessionEntry, SessionHeader, SessionInfo, SessionContext, SourceImageContent } from "./types";
 import { normalizeToolCalls } from "./normalize";
 import { withoutMessageSignatures } from "./message-signatures";
-import { getThinkingPreview, getTurnAnchors, isSubagentNotification, type TurnAnchorMessage } from "./message-display";
+import { getThinkingPreview, getTurnAnchors, isProcessNotification, type TurnAnchorMessage } from "./message-display";
 import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
 import { skillExpansionToCommand } from "./slash-display";
@@ -817,7 +817,7 @@ function turnAnchorShape(entry: SessionEntry): TurnAnchorMessage | null {
 
 /**
  * Minimap nodes above a page (`page[0]` is its oldest entry): chat anchors
- * except subagent notifications (#791), from getTurnAnchors() over the branch down to
+ * except process notifications (#791), from getTurnAnchors() over the branch down to
  * the page's end. The minimap numbers loaded turns from it, so a turn keeps its
  * number as older pages load. An anchor at the page's start that only the reply
  * above it makes one (an extension's message that opened a run) counts too:
@@ -841,7 +841,7 @@ function countTurnsBefore(entries: readonly SessionEntry[], page: readonly Sessi
   const onPage = getTurnAnchors(shown);
   let turns = 0;
   for (let idx = 0; idx < onBranch.length; idx++) {
-    if (onBranch[idx] && !isSubagentNotification(branch[idx]) && (idx < above.length || !onPage[idx - above.length])) turns++;
+    if (onBranch[idx] && !isProcessNotification(branch[idx]) && (idx < above.length || !onPage[idx - above.length])) turns++;
   }
   return turns;
 }

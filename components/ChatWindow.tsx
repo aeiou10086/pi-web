@@ -30,7 +30,7 @@ import {
   hasAssistantAnswer,
   hasTurnRef,
   isHiddenCustomMessage,
-  isSubagentNotification,
+  isProcessNotification,
   liveOutputPreview,
   LIVE_OUTPUT_PREVIEW_LINES,
   sumCost,
@@ -1155,8 +1155,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
               for (let i = messages.length - 1; i >= 0; i--) {
                 if (messages[i].role === "user") { lastUserIdx = i; break; }
               }
-              // Anchor for live-tail detection. A compaction summary or subagent
-              // completion can sit after the last user message and own the
+              // Anchor for live-tail detection. A compaction summary or extension
+              // wake-up can sit after the last user message and own the
               // still-streaming segment. lastUserIdx stays the scroll target.
               let lastAnchorIdx = -1;
               for (let i = messages.length - 1; i >= 0; i--) {
@@ -1297,9 +1297,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
 
                 for (let processIdx = userIdx + 1; processIdx < endIdx; processIdx++) {
                   const processMessage = messages[processIdx];
-                  // Late reports are still process, not another visible prompt.
-                  // Other trailing custom/command cards retain their placement.
-                  if (processIdx > finalAssistantIdx && !isSubagentNotification(processMessage)) continue;
+                  // Fold late notifications too, leaving other trailing cards below the answer.
+                  if (processIdx > finalAssistantIdx && !isProcessNotification(processMessage)) continue;
                   if (processMessage.role === "custom") {
                     // Not counted either: a turn whose only extra is a hidden message has no process details.
                     if (isHiddenCustomMessage(processMessage)) continue;
@@ -1346,7 +1345,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   const foldedMessages = messages.slice(userIdx + 1, endIdx).filter((message, offset) => {
                     const messageIdx = userIdx + 1 + offset;
                     return messageIdx < finalAssistantIdx || (!finalAnswerMessage && messageIdx === finalAssistantIdx)
-                      || (messageIdx > finalAssistantIdx && isSubagentNotification(message));
+                      || (messageIdx > finalAssistantIdx && isProcessNotification(message));
                   });
                   rendered.push(
                     <div
@@ -1387,7 +1386,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   }));
                 }
                 for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {
-                  if (!isSubagentNotification(messages[renderIdx])) rendered.push(renderMessage(renderIdx));
+                  if (!isProcessNotification(messages[renderIdx])) rendered.push(renderMessage(renderIdx));
                 }
                 idx = endIdx;
               }

@@ -7,7 +7,7 @@ import {
   markdownRemarkPlugins,
   normalizeDisplayMath,
 } from "@/lib/markdown";
-import { findFinalAssistantIndex, hasTurnRef, isHiddenCustomMessage, isSubagentNotification, splitFinalAssistantBlocks } from "@/lib/message-display";
+import { findFinalAssistantIndex, hasTurnRef, isHiddenCustomMessage, isProcessNotification, splitFinalAssistantBlocks } from "@/lib/message-display";
 import { loadMinimapPreviewLocked, saveMinimapPreviewLocked } from "@/lib/minimap-preview-lock";
 import type { AgentMessage, AssistantMessage, CustomMessage, TextContent, UserMessage } from "@/lib/types";
 import { useI18n } from "@/hooks/useI18n";
@@ -377,7 +377,7 @@ export const ChatMinimap = memo(function ChatMinimap({
         if (isAnchor) {
           // Consume the card's ref above, but keep subsequent replies and tool
           // counts with the preceding node. Never create a notification row.
-          if (isSubagentNotification(message)) continue;
+          if (isProcessNotification(message)) continue;
           const elementRect = element?.getBoundingClientRect();
           currentTurn = {
             userMessage: message as UserMessage | CustomMessage,
